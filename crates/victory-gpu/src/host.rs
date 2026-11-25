@@ -885,7 +885,14 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            // The card, not the processor's graphics (`crate::adapter`).
+            match crate::adapter::pick().as_ref().and_then(|p| Some((p, crate::adapter::plain(p)?))) {
+                Some((p, a)) => {
+                    D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                    tracing::info!(name = %p.name, dedicated_mb = p.dedicated >> 20, "host device on this adapter (VICTORY_ADAPTER chooses another)");
+                }
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+            }
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }

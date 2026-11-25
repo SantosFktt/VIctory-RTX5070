@@ -62,6 +62,37 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+/// The hardware adapter `VICTORY_ADAPTER` names (an index in
+/// high-performance order, or part of its name), else the one with the most
+/// dedicated memory: a PC whose processor has graphics of its own (Ryzen
+/// 7000/9000) may list those first.
+fn high_performance() -> Option<IDXGIAdapter> {
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let mut all: Vec<(IDXGIAdapter1, String, u64)> = Vec::new();
+        for i in 0.. {
+            let Ok(a) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) else {
+                break;
+            };
+            let Ok(d) = a.GetDesc1() else { continue };
+            if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || d.VendorId == 0x1414 {
+                continue;
+            }
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            all.push((a, String::from_utf16_lossy(&d.Description[..end]).to_lowercase(), d.DedicatedVideoMemory as u64));
+        }
+        let asked = std::env::var("VICTORY_ADAPTER").ok().map(|v| v.trim().to_lowercase());
+        let at = asked
+            .and_then(|v| match v.parse::<usize>() {
+                Ok(n) => (n < all.len()).then_some(n),
+                Err(_) => all.iter().position(|a| a.1.contains(&v)),
+            })
+            .or_else(|| all.iter().enumerate().max_by(|(i, a), (j, b)| a.2.cmp(&b.2).then(j.cmp(i))).map(|x| x.0))?;
+        all.swap_remove(at).0.cast().ok()
+    }
+}
+
 impl Host {
     /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
@@ -85,7 +116,12 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                // The card with the most memory, not the processor's
+                // graphics (as victory-gpu's `adapter`; `VICTORY_ADAPTER`).
+                match high_performance() {
+                    Some(a) => D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?,
+                    None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?,
+                }
                 // A machine without a graphics card gives the software
                 // adapter as its default device (a hosted test runner,
                 // whose first adapter is a display stub that cannot make a
