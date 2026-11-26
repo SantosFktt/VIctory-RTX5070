@@ -256,6 +256,12 @@ Com `VICTORY_CARD_BUFFERS_MIN_KB=64`, na prisão, ~4.400 draws: **25-26 fps (38-
 Uma rodada fechou ao fim (janela fechada, sem crash.log novo); a seguinte ficou estável.
 Sonda: o jogo lê ~1 % do que pousa; a releitura de `take_landed` acha ~90 % igual (8.9 MB de 9.8).
 
+`VICTORY_WINDOWS_BAR_MB=2048` (janelas fora de buffers na VRAM via ReBAR) piorou: 19 fps contra
+25-26, GPU a 99 % (run 20261126-1719). Fica desligado.
+
+`VICTORY_BETWEEN_POOL` em A/B (run 20261126-1741): na prisão, ~4.4k draws, 54.7 vs 54.5 ms, 53.2 vs 54.5 ms.
+Dentro do ruído. Fica desligado.
+
 ## Ideias / próximos passos (em ordem)
 
 1. ~~Build Zen 5~~ (feito: +3 %, ruído). ~~720p~~ (feito: −13 % fps, bem mais nítido).
