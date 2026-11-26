@@ -7,11 +7,11 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-11-26 12:00.
+Última atualização: 2026-11-26 12:05.
 
 ## Agora (o que está em andamento)
 
-- **Espera CPU↔GPU: resolvida** (o usuário aprovou atacar). Commitado no `main` local:
+- **Espera CPU↔GPU: resolvida** (o usuário aprovou atacar). No GitHub (8f5a989):
   - Diagnóstico (`card_steps.rs`, `note_behind`, linha de log "refused behind a copy at
     its place"): 0,8 submissões/frame recusadas; ~5 fills/frame leem o que uma cópia
     "no lugar" escreveu, **todos inteiros dentro dela e com deslocamento 0** (metade na
@@ -43,7 +43,7 @@
   - Feito: `play-5070.ps1` liga `VICTORY_FORWARD_PLACED=1` e `VICTORY_PLACED_ORDER=1`
     por padrão (`-Env '...=0'` desliga).
   - Rodada R (padrões novos, mesma cena da J): **18,1 fps** (mediana 17,8), 55,3 ms;
-    0 recusas, "title memory read" 0,0; imagem ok. Commitado. Push: pedir ao usuário.
+    0 recusas, "title memory read" 0,0; imagem ok. Commit 8f5a989, enviado ao GitHub (12:05).
   - Se aparecer problema (imagem quebrada / device lost): desligar com
     `-Env 'VICTORY_FORWARD_PLACED=0;VICTORY_PLACED_ORDER=0'`.
 
