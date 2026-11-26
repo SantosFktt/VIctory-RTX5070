@@ -43,16 +43,24 @@ Diagnostics builds, the prologue (the prison corridors and window):
 | The same, built for Zen 5 | 17.3 | 30 ms | 21 ms |
 | The same, world at 720p (`-Resolution 720`) | 15.1 | 36 ms | 23 ms |
 | 540p, Zen 5, `VICTORY_PLACED_ORDER=1` (A/B in one run) | 17.0 | 28 ms | 23 ms |
+| **540p, `VICTORY_FORWARD_PLACED=1` + `VICTORY_PLACED_ORDER=1` (now the default)** | **18.1** | | 24 ms |
 
 The scene moves on between runs (a cutscene), so differences under about 15 %
-are noise; the last four rows are of the same still scene. The build for Zen 5
-gives about 3 %, within the noise. 720p costs 13 % and is much sharper. On
-Series S the frame is now the thread that sends submissions: about 52 ms a frame,
-18-22 ms of it waiting for the card, because a fill of constants reads bytes in a
-174 MB range that the skinning passes may write, behind a copy in the same list
-(`crates/victory-gpu/src/host/card_steps.rs`; `VICTORY_PLACED_ORDER` does not
-lift it). The picture at 540p is right, softer than 4K; one face in the prison
-office came out too pale. About 590 indirect executions a frame
+are noise; the last five rows are of the same still scene. The build for Zen 5
+gives about 3 %, within the noise. 720p costs 13 % and is much sharper.
+
+On Series S the frame was the thread that sends submissions: 0.8 submissions a
+frame stood 18-33 ms waiting for the card, because a fill of constants read bytes
+in a 174 MB range that the skinning passes may write. Every such fill read
+exactly what a copy at its place, ahead of it, had just written (the title's ring
+of constants). Now that copy also writes its bytes into a buffer of its own, and
+the fill's slot shows that buffer (`VICTORY_FORWARD_PLACED`,
+`crates/victory-gpu/src/host/place.rs` and `card_steps.rs`); with
+`VICTORY_PLACED_ORDER` the fills ahead of the copy go to the card too. Together:
+no submission waits for that any more, frames 58.6 -> 55.3 ms in one A/B run.
+The next limit is elsewhere (lists in the air, the landing of what shaders wrote).
+The picture at 540p is right, softer than 4K; one face in the prison office came
+out too pale. About 590 indirect executions a frame
 are left out there, most likely those of the ray-tracing passes the preset
 skips (`scripts\rt_off_hashes.txt`).
 

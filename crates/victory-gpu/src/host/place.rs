@@ -43,6 +43,30 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
+/// Whether a copy at its place also puts its bytes into a buffer of its own,
+/// readable as constants, for the fills behind it that read only what it
+/// writes (`VICTORY_FORWARD_PLACED=1`; off by default; `card_steps::does_of`).
+///
+/// Why: with flights in the air that may write the destination (the title's
+/// ring of constants lies in the 174 MB heap the skinning passes declare they
+/// write), such a fill could neither be done on the CPU (it would wait for the
+/// flights) nor on the card in front of the submission (the copy has not run
+/// there yet): 0.8 submissions a frame stood 18-22 ms each (prison window,
+/// Series S, RTX 5070). All of those fills read exactly the copy's bytes, at
+/// its start, in its list or a later one of the submission: their slot is
+/// pointed at the copy's own buffer instead, which holds at the draw what the
+/// copy put there. As with the CPU's fill, shader writes of the submission
+/// between the copy and the draw are not seen; a CPU write between (another
+/// copy, a step of ours) keeps the fill as it was.
+pub(super) fn forward() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FORWARD_PLACED") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FORWARD_PLACED"))
+}
+
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
@@ -59,6 +83,9 @@ pub(super) struct Placed {
     pub(super) shadow: std::sync::Arc<Shadow>,
     /// Upload memory the list copies from, to be given the source's bytes.
     from: Option<usize>,
+    /// The copy's bytes in a buffer of their own, readable as constants once
+    /// the copy has run, and its address on the card ([`forward`]).
+    pub(super) forward: Option<(ID3D12Resource, u64)>,
 }
 
 impl Placed {
@@ -219,10 +246,12 @@ impl HostList {
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
         unsafe { wait_for_all(host, &self.list) };
-        match (&own, &scratch) {
+        // What the copy read its bytes from (buffer, offset), for `forward`.
+        let read: (ID3D12Resource, u64) = match (&own, &scratch) {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
+                STATS[2].fetch_add(1, Ordering::Relaxed);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
                     let Some(between) = self.between(host, len as u64) else {
                         return false;
@@ -233,16 +262,37 @@ impl HostList {
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
+                    (between, 0)
                 } else {
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    (from.buffer.clone(), offset)
                 }
-                STATS[2].fetch_add(1, Ordering::Relaxed);
             }
-            (None, Some((from, offset, _))) => unsafe {
-                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
-            },
+            (None, Some((from, offset, _))) => {
+                unsafe { self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64) };
+                (from.clone(), *offset)
+            }
             (None, None) => return false,
-        }
+        };
+        // The same bytes into a buffer of their own (both copies only read the
+        // source), left readable as constants and by shaders (a slot's raw
+        // twin, `HostHeap::constant_at`).
+        let forward = if forward() {
+            self.between(host, len as u64).map(|fwd| unsafe {
+                self.list.CopyBufferRegion(&fwd, 0, &read.0, read.1, len as u64);
+                self.list.ResourceBarrier(&[transition(
+                    &fwd,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+                let gpu = fwd.GetGPUVirtualAddress();
+                (fwd, gpu)
+            })
+        } else {
+            None
+        };
         unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -254,6 +304,7 @@ impl HostList {
             len,
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
+            forward,
         }));
         deferred.title_written();
         self.changed_something();

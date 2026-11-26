@@ -46,6 +46,12 @@ foreach ($pair in ($Env -split ';' | Where-Object { $_ -match '=' })) {
 }
 # The RTX 5070, never the Radeon inside the processor (host.rs chosen_adapter, adapter.rs).
 $tuned = @{ VICTORY_ADAPTER = 'RTX' }
+# Fills of constants behind a copy at its place read the copy's own buffer (place.rs `forward`), and
+# a copy at its place refuses the card's steps only for what stands behind it (card_steps.rs
+# `placed_order`): together 0 submissions a frame wait for flights to land, against 0.8 that stood
+# 18-33 ms each; frames 58.6 -> 55.3 ms in one A/B run (prison window, 2026-11-26).
+# -Env 'VICTORY_FORWARD_PLACED=0;VICTORY_PLACED_ORDER=0' turns them off.
+$tuned.VICTORY_FORWARD_PLACED = '1'; $tuned.VICTORY_PLACED_ORDER = '1'
 if ($Mine -or $Old) {
     # 16 hardware threads, shared with the title's own: the fork's thread counts were for a
     # 24-thread i9-12900K. Lists translated by 6 (8), descriptor records by 4 (6), views by 3 (4),

@@ -7,9 +7,45 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-11-26 11:00.
+Última atualização: 2026-11-26 12:00.
 
 ## Agora (o que está em andamento)
+
+- **Espera CPU↔GPU: resolvida** (o usuário aprovou atacar). Commitado no `main` local:
+  - Diagnóstico (`card_steps.rs`, `note_behind`, linha de log "refused behind a copy at
+    its place"): 0,8 submissões/frame recusadas; ~5 fills/frame leem o que uma cópia
+    "no lugar" escreveu, **todos inteiros dentro dela e com deslocamento 0** (metade na
+    mesma lista, metade em listas posteriores). Hipótese confirmada.
+  - **`VICTORY_FORWARD_PLACED=1`** (desligada por padrão; aceita `VICTORY_AB`):
+    `place.rs` `place_copy` grava a cópia também num buffer próprio (`between`, 64 KB,
+    estado VERTEX_AND_CONSTANT_BUFFER) e guarda em `Placed::forward`. Em
+    `card_steps.rs` `does_of`, um fill com `FillTo::Slot` cujo último escritor da CPU
+    (Copy/Placed/Run) é uma cópia no lugar que o contém inteiro, a múltiplo de 256 bytes,
+    vira `Does::Forward`: o `plan` o ignora; `take_steps` aponta o slot para o buffer da
+    cópia (`descriptor::constant_slot`) e põe o passo em `Taken.steps` (a CPU pula).
+    Contador no log: "fills read a copy at its place's own buffer".
+  - Rodada O (A/B só `FORWARD_PLACED`): encaminha ~14 fills/frame nas fases ligadas
+    (57,5 × 60,1 ms), mas 0,8 submissões/frame continuam recusadas: com todos os fills
+    de trás já encaminhados ("fills behind … 0.00"), quem recusa é a regra padrão do
+    `plan` (sem `PLACED_ORDER`, qualquer passo que leia o destino recusa, inclusive
+    fills *antes* da cópia: o jogo reusa o mesmo endereço do anel a cada frame).
+  - Rodada P (`FORWARD_PLACED=1` fixo): 17,5 fps, recusas 0,78 → 0,53-0,63/frame,
+    imagem igual (print ok).
+  - **Rodada Q (A/B das 4 combinações, mesma partida): as duas juntas resolvem.**
+    Médias: nenhuma 58,6 ms (mediana 58,6); só PLACED_ORDER 59,8; só FORWARD 58,0;
+    **as duas 55,3 ms (mediana 53,5)**. Nas fases com as duas: **0 submissões recusadas**,
+    espera "title memory read" **0,0 ms** (era 20-33). Sobra uma espera nova e menor:
+    "lists in the air" 5-9 ms/frame (a CPU agora corre à frente; o próximo limite é
+    outro: GPU ~27 ms, thread de envio ~30 ms de trabalho, pouso/relay ~18 ms).
+  - Feito: estado do buffer encaminhado = VERTEX_AND_CONSTANT_BUFFER |
+    NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE (a SRV "gêmea" do `constant_at`).
+    `cargo test -p victory-gpu --features diagnostics card_steps`: 8 ok, 1 ignorado.
+  - Feito: `play-5070.ps1` liga `VICTORY_FORWARD_PLACED=1` e `VICTORY_PLACED_ORDER=1`
+    por padrão (`-Env '...=0'` desliga).
+  - Rodada R (padrões novos, mesma cena da J): **18,1 fps** (mediana 17,8), 55,3 ms;
+    0 recusas, "title memory read" 0,0; imagem ok. Commitado. Push: pedir ao usuário.
+  - Se aparecer problema (imagem quebrada / device lost): desligar com
+    `-Env 'VICTORY_FORWARD_PLACED=0;VICTORY_PLACED_ORDER=0'`.
 
 - `main` (= `nvidia-merge`, o fork VIctory-NVIDIA juntado) **enviado para o GitHub**
   (`origin/main`, 2026-11-26 ~11:00, com aprovação do usuário). A conta logada aqui é
@@ -18,8 +54,8 @@
 - README com o hardware real e as medições: feito (commit 75592a6).
 - Rodadas longas J/K/L: feitas (tabela abaixo).
 - Rodadas M/N (`VICTORY_PLACED_ORDER`): feitas, sem ganho (ver "Gargalo atual").
-- Nada rodando. Parado para o usuário decidir: padrão 540p × 720p,
-  e se ataco a espera CPU↔GPU (mudança funda, abaixo).
+- Antes disto: parado para o usuário decidir padrão 540p × 720p
+  (ainda em aberto).
 - Na rodada M a janela do jogo foi fechada às 10:24:53 ("window closed" no log, sem crash):
   provavelmente pelo usuário. Se fechar no meio, a rodada perde os dados.
 
@@ -146,11 +182,11 @@ Risco: só tem testes unitários; conferir imagem (corpos esticados, texturas) e
 ## Ideias / próximos passos (em ordem)
 
 1. ~~Build Zen 5~~ (feito: +3 %, ruído). ~~720p~~ (feito: −13 % fps, bem mais nítido).
-2. **A espera CPU↔GPU de ~18-20 ms/frame** (ver "Gargalo atual"): diagnóstico
-   mesma-lista × lista-posterior, depois cortar a lista ou encaminhar a cópia.
-3. Outras partes do frame (log, linhas "preparing per frame", "landing per frame",
+2. ~~A espera CPU↔GPU~~ (feito: `VICTORY_FORWARD_PLACED` + `VICTORY_PLACED_ORDER`, 16,8 → 18,1 fps).
+3. **Próximo limite:** "lists in the air" (3-9 ms/frame) e o pouso do que os shaders
+   escrevem (relay/land ~18 ms). Outras partes do frame (log, linhas "preparing per frame", "landing per frame",
    "list calls translated"): a thread de envio trabalha ~30 ms/frame fora da espera.
 4. Rosto esbranquiçado: comparar com `-Quality` e com `VICTORY_NAN_SCRUB=0`.
 5. Pedir ao usuário: paginação fixa 32-48 GB (precisa de admin + reiniciar) e cache de
    shader da NVIDIA ≥ 10 GB.
-6. Push do branch para o GitHub do usuário: só com aprovação.
+6. Cada push para o GitHub: só com aprovação do usuário.
