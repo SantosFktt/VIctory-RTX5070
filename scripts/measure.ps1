@@ -4,8 +4,9 @@
 #   scripts\measure.ps1 -NoBuild -Env 'VICTORY_X=1;VICTORY_Y=2'
 # (-Env, not a hashtable: `powershell -File` passes every argument as text.)
 #   scripts\measure.ps1 -Build diag-zen5 (the build for this PC's processor, scripts\build-5070.ps1)
+#   scripts\measure.ps1 -Play '-Mine -Resolution 720'   (switches of play-5070.ps1)
 param([switch]$NoBuild, [int]$Seconds = 150, [string]$Env = '',
-    [ValidateSet('diag', 'diag-zen5')][string]$Build = 'diag')
+    [ValidateSet('diag', 'diag-zen5')][string]$Build = 'diag', [string]$Play = '')
 $root = Split-Path $PSScriptRoot
 # (Passed on to play-5070.ps1: play.ps1 clears every VICTORY_* variable it does not set.)
 if ($Env) { Write-Host "env $Env" }
@@ -26,6 +27,7 @@ if (-not $NoBuild -and $Build -eq 'diag-zen5') {
 $before = Get-ChildItem "$root\logs\*.log" -ErrorAction SilentlyContinue | Measure-Object | Select-Object -ExpandProperty Count
 $args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$root\scripts\play-5070.ps1", '-Build', $Build)
 if ($Env) { $args += @('-Env', "`"$Env`"") }
+if ($Play) { $args += @($Play -split '\s+' | Where-Object { $_ }); Write-Host "play $Play" }
 Start-Process powershell -ArgumentList $args -WindowStyle Minimized
 Start-Sleep 90
 # Enter until the world draws (over 1,000 draws a frame), at most 4 minutes.

@@ -1,6 +1,111 @@
-# VIctory on NVIDIA
+# VIctory on an RTX 5070
+
+A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
+that runs an Xbox Series title natively on Windows from files the user supplies,
+set up and built for **one PC: a GeForce RTX 5070 with a Ryzen 7 9800X3D and
+32 GB of RAM**. It joins
+[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX) (the
+AMD fork it started from) and
+[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+(the same card and processor; its README follows below, from "Built from many
+projects"), with this PC's own build and launcher on top.
+
+**This repository contains no game files, code or assets.** You need your own
+copy of the game. It is not affiliated with or endorsed by the game's developer
+or publisher.
+
+## The PC
+
+| | |
+|---|---|
+| Processor | AMD Ryzen 7 9800X3D: Zen 5, 8 cores / 16 threads on one CCD (no fast and slow cores), 96 MB L3, AVX-512 |
+| Graphics | NVIDIA GeForce RTX 5070 12 GB (Blackwell; waves of 32 lanes only), driver 621.40 |
+| Memory | 32 GB DDR5-6000 (2 x 16 GB) |
+| System | Windows 11 Pro 25H2 (build 26200) |
+| Display | 1920x1080 |
+
+The processor's own Radeon graphics is in the PC too; the layer is told to use
+the RTX 5070 (`VICTORY_ADAPTER=RTX`).
+
+## Where it stands on this PC (2026-11-26)
+
+Diagnostics builds, the prologue (the prison corridors and window):
+
+| Setup | fps | GPU a frame | CPU preparing a frame |
+|---|---|---|---|
+| Series X, full size (the 7900 XTX fork's way, `-Old`) | 5 | 130-140 ms | 42 ms |
+| The same, `VICTORY_DISPLAY_MODE=1920x1080` | 5.4 | 133 ms: the title still draws at 3840x2160 | 43 ms |
+| The same, built for Zen 5 (`-Build diag-zen5`) | 5.3 | 133 ms | 45 ms |
+| **Series S, world at 540p (the default)** | **18.1** | **13 ms** | 32 ms |
+| The same, with `-Mine` | 15.0 | 25 ms | 31 ms |
+| **The same, built for Zen 5** | **17.5** | 25 ms | **24 ms** |
+
+The scene moves on between runs (a cutscene), so differences under about 15 %
+are noise. On Series S at 540p the card has room to spare and the processor is
+the limit; the build for Zen 5 cut its time to prepare a frame by about a
+quarter in these runs. The picture at 540p is right, softer than 4K; one face
+in the prison office came out too pale. About 590 indirect executions a frame
+are left out there, most likely those of the ray-tracing passes the preset
+skips (`scripts\rt_off_hashes.txt`).
+
+Why the title draws at 4K whatever the TV: its dynamic resolution moves
+between 2/3 and 1 of the output by the GPU time it reads from four timestamps a
+frame, and the layer writes them all at once when the frame lands, so it reads
+0 ms and stays at 1. The render scale patch (`VICTORY_RENDER_SCALE`, from
+VIctory-NVIDIA) pins the scale instead; the Series S profile lowers the output
+to 1080p and the title's own detail.
+
+What 32 GB of RAM means: on Series X the layer reached 28 GB of private memory
+with 1.3 GB left to commit (a page file of 2 GB, automatically managed). Give
+Windows a fixed page file (below).
+
+## How to run it on this PC
+
+```powershell
+git clone https://github.com/SantosFktt/VIctory-RTX5070 VIctory-RTX5070
+cd VIctory-RTX5070
+copy victory.example.toml victory.toml      # then set game_dir and the other paths, outside this folder
+cargo build --locked --profile diag -p victory --features diagnostics
+scripts\play-5070.ps1                       # the title in victory.toml's game_dir
+```
+
+`scripts\play-5070.ps1` is `scripts\play-nvidia.ps1` (below) with the RTX 5070
+picked and the log written to `logs\`. Its switches:
+
+- `-Resolution 720` (or 480, 540; `-SeriesX -Resolution 1080`): the height the
+  world is drawn at. The default is 540 on Series S.
+- `-Mine`: this PC's own switches on top (thread counts for 16 threads instead
+  of 24, wide indirect dispatches, descriptor slots back as soon as a submission
+  has run).
+- `-Old`: the 7900 XTX fork's way (`scripts\play.ps1`, Series X at full size).
+- `-SmoothMotion`: the copy `victory_sm.exe`, for an NVIDIA App Smooth Motion
+  profile (off by default here, so measurements are of real frames).
+- `-Build diag-zen5`: the build for this processor, made by
+  `scripts\build-5070.ps1` (`-C target-cpu=znver5`, the whole program optimized
+  as one; about 4 minutes). It runs only on Zen 4/5 processors.
+- `-Env 'VICTORY_X=1;VICTORY_Y=2'`: other switches.
+
+`scripts\measure.ps1 [-Build diag-zen5] [-Play '-Mine'] [-Env ...]` is one
+measured round: it starts the title, passes the start screen by itself, waits in
+the world and prints frame and GPU times from the log.
+
+### Windows settings for this PC
+
+- **Page file**: fixed, 32 GB at least and 48 GB at most, on the NVMe SSD
+  (`sysdm.cpl` > Advanced > Performance > Settings > Advanced > Virtual memory).
+  "Automatically managed" starts at 2 GB and has to grow during the run.
+- **NVIDIA Control Panel > Manage 3D settings > Shader Cache Size**: 10 GB or
+  more (the driver's cache already holds 9.8 GB for this title).
+- **Settings > Gaming > Captures**: background recording off.
+- Run from a normal window, not as administrator (the driver then keeps its
+  shader cache elsewhere).
+
+---
 
 ## Built from many projects
+
+(From here on, VIctory-NVIDIA's README: "we", "this fork" and "this machine"
+are that project and its PC, which had 64 GB of RAM.)
 
 This repository did not come from one place. Over several weeks we built, ran
 and measured the work of many projects on the same NVIDIA machine, kept what

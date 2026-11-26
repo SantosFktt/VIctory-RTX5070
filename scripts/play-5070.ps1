@@ -2,19 +2,31 @@
 # so no fast/slow core split), GeForce RTX 5070 12 GB, 32 GB of RAM.
 #   scripts\play-5070.ps1                     (game_scarlett_master.exe in victory.toml's game_dir)
 #   scripts\play-5070.ps1 -Exe <path of game_scarlett_master.exe>
-# -Safe / -RayTracing / -Build / -More as in play.ps1 (-Build diag-zen5: scripts\build-5070.ps1).
-# Indirect dispatches past 65,535 groups run as asked (VICTORY_INDIRECT_WIDE=2): on the
-# 7900 XTX that ended the blocky patches. The RTX 5070 (driver 621.40) runs every group once
-# (`card_runs_wide_indirect_dispatches` with VICTORY_INDIRECT_WIDE=2, 2026-11-25).
-# -NoWide cuts them at 65,535 again.
+# By default the NVIDIA preset (scripts\play-nvidia.ps1, from trustno1-coder/VIctory-NVIDIA,
+# measured on the same card and processor): Series S profile, the world rendered at half
+# its size (540p) and stretched by the title's own upscaler, ray tracing mostly off.
+# -SeriesX / -Resolution / -Quality / -RayTracing as in play-nvidia.ps1:
+#   -Resolution 720       a sharper world (Series S outputs 1080p; 1080 there stops at start)
+#   -SeriesX -Resolution 1080
+# -SmoothMotion  the copy victory_sm.exe, for an NVIDIA App Smooth Motion profile (off here:
+#                measurements are of real frames).
+# -Mine          this PC's own switches on top (thread counts for 16 threads, wide indirect
+#                dispatches, slots back at landing; see below).
+# -Old           the 7900 XTX fork's way (scripts\play.ps1): Series X at full size, about 5 fps.
+# -Build diag-zen5: the build for this processor (scripts\build-5070.ps1).
+# -Env 'VICTORY_X=1;VICTORY_Y=2' adds or overrides switches (also for `powershell -File`).
 param(
     [string]$Exe = '',
-    [switch]$Safe,
+    [switch]$SeriesX,
+    [ValidateSet('', '2160', '1440', '1080', '720', '540', '480')][string]$Resolution = '',
+    [switch]$Quality,
     [switch]$RayTracing,
-    [switch]$NoWide,
+    [switch]$SmoothMotion,
+    [switch]$Mine,
+    [switch]$Old,
+    [switch]$Safe,
     [ValidateSet('diag', 'diag-zen5', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{},
-    # 'VICTORY_X=1;VICTORY_Y=2', like -More but as text (for `powershell -File`, scripts\measure.ps1).
     [string]$Env = ''
 )
 if (-not $Exe) {
@@ -32,27 +44,22 @@ foreach ($pair in ($Env -split ';' | Where-Object { $_ -match '=' })) {
     $k, $v = $pair -split '=', 2
     $More[$k.Trim()] = $v.Trim()
 }
-$tuned = @{
-    # The RTX 5070, never the Radeon inside the processor (crates\victory-gpu\src\adapter.rs).
-    VICTORY_ADAPTER = 'RTX'
+# The RTX 5070, never the Radeon inside the processor (host.rs chosen_adapter, adapter.rs).
+$tuned = @{ VICTORY_ADAPTER = 'RTX' }
+if ($Mine -or $Old) {
     # 16 hardware threads, shared with the title's own: the fork's thread counts were for a
     # 24-thread i9-12900K. Lists translated by 6 (8), descriptor records by 4 (6), views by 3 (4),
     # the title's bytes under shader writes by 4 (6), pipelines made by 8 (10).
-    VICTORY_THIN_THREADS = '6'; VICTORY_VIEW_THREADS = '4'; VICTORY_UNDER_THREADS = '4'
-    VICTORY_PIPELINE_WORKERS = '8'; VICTORY_LAND_THREADS = '3'
+    $tuned.VICTORY_THIN_THREADS = '6'; $tuned.VICTORY_VIEW_THREADS = '4'; $tuned.VICTORY_UNDER_THREADS = '4'
+    $tuned.VICTORY_PIPELINE_WORKERS = '8'; $tuned.VICTORY_LAND_THREADS = '3'
+    if (-not $Safe) { $tuned.VICTORY_JOIN_PARTS = '6' }
+    # Indirect dispatches past 65,535 groups run as asked: the RTX 5070 (driver 621.40) runs every
+    # group once (`card_runs_wide_indirect_dispatches`, 2026-11-25).
+    $tuned.VICTORY_INDIRECT_WIDE = '2'
+    # Dynamic descriptor slots given back as soon as a submission has run (draw.rs
+    # `slots_at_landing`): on Series X at full size, 0 tables refused against 3,000 a frame.
+    $tuned.VICTORY_SLOTS_AT_LANDING = '1'
 }
-# Submissions joined: 6 rather than 8 (8 cores, not 24 threads). Not with -Safe.
-if (-not $Safe) { $tuned.VICTORY_JOIN_PARTS = '6' }
-# (12 GB card and 32 GB RAM: the buffer, staging and idle limits already scale from the card's
-# budget and the free RAM. VICTORY_KEEP_FREED stays on: memory given back early was what the
-# device losses of 2026-11-25 read.)
-$tuned.VICTORY_INDIRECT_WIDE = if ($NoWide) { '0' } else { '2' }
-# Dynamic descriptor slots given back as soon as a submission has run, not two frames later at
-# the lists' reset (crates\victory-gpu\src\draw.rs `slots_at_landing`): in the prison window
-# 0 tables refused and 0 indirect draws dropped, against 3,000 and 1,000-1,550 a frame; the
-# draws that now run cost the card 74 -> 141 ms a frame (8 -> 5 fps), 2026-11-26.
-# -Env 'VICTORY_SLOTS_AT_LANDING=0' turns it off.
-$tuned.VICTORY_SLOTS_AT_LANDING = '1'
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 # Every run's log kept in logs\, for measuring (crates\victory-core\src\logging.rs).
 $logs = Join-Path $PSScriptRoot '..\logs'
@@ -62,9 +69,16 @@ Write-Host "Log: $($tuned.VICTORY_LOG_FILE)"
 
 $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
 $page = (Get-CimInstance Win32_PageFileUsage | Measure-Object AllocatedBaseSize -Sum).Sum / 1024
-if ($ram + $page -lt 72) {
-    Write-Host "Aviso: $ram GB de RAM + $([math]::Round($page)) GB de arquivo de paginacao. O jogo usa 40-46 GB:"
-    Write-Host "       deixe o arquivo de paginacao em pelo menos 40 GB num SSD (sysdm.cpl > Avancado > Desempenho)."
+if ($ram + $page -lt 64) {
+    Write-Host "Aviso: $ram GB de RAM + $([math]::Round($page)) GB de arquivo de paginacao; o jogo chega a 28-30 GB:"
+    Write-Host "       deixe o arquivo de paginacao fixo em 32-48 GB num SSD (sysdm.cpl > Avancado > Desempenho)."
 }
 
-& (Join-Path $PSScriptRoot 'play.ps1') -Exe $Exe -Safe:$Safe -RayTracing:$RayTracing -Build $Build -More $tuned
+if ($Old) {
+    & (Join-Path $PSScriptRoot 'play.ps1') -Exe $Exe -Safe:$Safe -RayTracing:$RayTracing -Build $Build -More $tuned
+    return
+}
+$nvidia = @{ Exe = $Exe; SeriesX = $SeriesX; Quality = $Quality; RayTracing = $RayTracing
+    NoSmoothMotion = (-not $SmoothMotion); Build = $Build; More = $tuned }
+if ($Resolution) { $nvidia.Resolution = $Resolution }
+& (Join-Path $PSScriptRoot 'play-nvidia.ps1') @nvidia
