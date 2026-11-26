@@ -7,17 +7,20 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-11-26 10:40.
+Última atualização: 2026-11-26 10:50.
 
 ## Agora (o que está em andamento)
 
-- Branch **`nvidia-merge`**: o fork VIctory-NVIDIA foi juntado aqui e é o novo padrão.
-  Ainda **não** foi para o `main` nem para o GitHub (`origin`): falta o usuário aprovar
-  o push.
+- O `main` local = `nvidia-merge` (o fork VIctory-NVIDIA juntado; é o novo padrão).
+  O usuário aprovou o push para `origin/main`, mas o GitHub recusou (403): a única
+  conta logada neste PC (`gh auth status`, credential manager) é **SantosFktt**, sem
+  permissão em SantosFktt/VIctory-RTX5070. Não mexa em credenciais: o usuário
+  precisa dar acesso (colaborador) ou logar a outra conta (`gh auth login`). Depois:
+  `git push origin main` (é fast-forward a partir de 0a43566).
 - README com o hardware real e as medições: feito (commit 75592a6).
 - Rodadas longas J/K/L: feitas (tabela abaixo).
 - Rodadas M/N (`VICTORY_PLACED_ORDER`): feitas, sem ganho (ver "Gargalo atual").
-- Nada rodando. Parado para o usuário decidir: push para o GitHub, padrão 540p × 720p,
+- Nada rodando. Parado para o usuário decidir: acesso ao GitHub, padrão 540p × 720p,
   e se ataco a espera CPU↔GPU (mudança funda, abaixo).
 - Na rodada M a janela do jogo foi fechada às 10:24:53 ("window closed" no log, sem crash):
   provavelmente pelo usuário. Se fechar no meio, a rodada perde os dados.
