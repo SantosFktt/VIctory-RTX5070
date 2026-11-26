@@ -57,9 +57,11 @@ if ($true) {
     # 16 hardware threads, shared with the title's own: the fork's thread counts were for a
     # 24-thread i9-12900K. Lists translated by 6 (8), descriptor records by 4 (6), views by 3 (4),
     # the title's bytes under shader writes by 4 (6), pipelines made by 8 (10).
-    $tuned.VICTORY_THIN_THREADS = '6'; $tuned.VICTORY_VIEW_THREADS = '4'; $tuned.VICTORY_UNDER_THREADS = '4'
-    $tuned.VICTORY_PIPELINE_WORKERS = '8'; $tuned.VICTORY_LAND_THREADS = '3'
-    if (-not $Safe) { $tuned.VICTORY_JOIN_PARTS = '6' }
+    $tuned.VICTORY_THIN_THREADS = '6'; $tuned.VICTORY_VIEW_THREADS = '4'
+    $tuned.VICTORY_PIPELINE_WORKERS = '8'; $tuned.VICTORY_LAND_THREADS = '4'
+    if (-not $Safe) { $tuned.VICTORY_JOIN_PARTS = '12' }
+    # Together with the two above: 38.3 -> 37.1 ms in the prison (bench-5070.ps1, 2026-11-26).
+    $tuned.VICTORY_UNDER_THREADS = '6'; $tuned.VICTORY_WIDE_SPIN = '50'
     # Indirect dispatches past 65,535 groups run as asked: the RTX 5070 (driver 621.40) runs every
     # group once (`card_runs_wide_indirect_dispatches`, 2026-11-25).
     $tuned.VICTORY_INDIRECT_WIDE = '2'
