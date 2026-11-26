@@ -247,6 +247,15 @@ endereços foi adicionado).
 e na 3ª, `AppHangB1`). Provável acesso de kernel/driver à página sem acesso. Não usar sem antes
 excluir esses acessos.
 
+## 17:00-17:20: buffers pequenos na VRAM (`VICTORY_CARD_BUFFERS_MIN_KB=64`) — GANHO
+
+Perfil (run 20261126-164550): a GPU estava 97-99 % ocupada (nvidia-smi sm 99 %), e "on the GPU"
+alto: os shaders liam pelo PCIe as cópias de buffers < 1 MiB (que ficavam na RAM).
+Com `VICTORY_CARD_BUFFERS_MIN_KB=64`, na prisão, ~4.400 draws: **25-26 fps (38-40 ms)** contra
+18-19 fps (53-55 ms). Imagem correta (screenshot). Agora padrão em `play-5070.ps1`.
+Uma rodada fechou ao fim (janela fechada, sem crash.log novo); a seguinte ficou estável.
+Sonda: o jogo lê ~1 % do que pousa; a releitura de `take_landed` acha ~90 % igual (8.9 MB de 9.8).
+
 ## Ideias / próximos passos (em ordem)
 
 1. ~~Build Zen 5~~ (feito: +3 %, ruído). ~~720p~~ (feito: −13 % fps, bem mais nítido).
