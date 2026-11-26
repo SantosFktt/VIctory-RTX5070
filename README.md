@@ -38,13 +38,21 @@ Diagnostics builds, the prologue (the prison corridors and window):
 | The same, built for Zen 5 (`-Build diag-zen5`) | 5.3 | 133 ms | 45 ms |
 | **Series S, world at 540p (the default)** | **18.1** | **13 ms** | 32 ms |
 | The same, with `-Mine` | 15.0 | 25 ms | 31 ms |
-| **The same, built for Zen 5** | **17.5** | 25 ms | **24 ms** |
+| The same, built for Zen 5 | 17.5 | 25 ms | 24 ms |
+| Series S 540p, the prison window (same scene, 400 s in) | 16.8 | 32 ms | 20 ms |
+| The same, built for Zen 5 | 17.3 | 30 ms | 21 ms |
+| The same, world at 720p (`-Resolution 720`) | 15.1 | 36 ms | 23 ms |
+| 540p, Zen 5, `VICTORY_PLACED_ORDER=1` (A/B in one run) | 17.0 | 28 ms | 23 ms |
 
 The scene moves on between runs (a cutscene), so differences under about 15 %
-are noise. On Series S at 540p the card has room to spare and the processor is
-the limit; the build for Zen 5 cut its time to prepare a frame by about a
-quarter in these runs. The picture at 540p is right, softer than 4K; one face
-in the prison office came out too pale. About 590 indirect executions a frame
+are noise; the last four rows are of the same still scene. The build for Zen 5
+gives about 3 %, within the noise. 720p costs 13 % and is much sharper. On
+Series S the frame is now the thread that sends submissions: about 52 ms a frame,
+18-22 ms of it waiting for the card, because a fill of constants reads bytes in a
+174 MB range that the skinning passes may write, behind a copy in the same list
+(`crates/victory-gpu/src/host/card_steps.rs`; `VICTORY_PLACED_ORDER` does not
+lift it). The picture at 540p is right, softer than 4K; one face in the prison
+office came out too pale. About 590 indirect executions a frame
 are left out there, most likely those of the ray-tracing passes the preset
 skips (`scripts\rt_off_hashes.txt`).
 

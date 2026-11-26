@@ -7,15 +7,20 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-11-26 09:50.
+Última atualização: 2026-11-26 10:40.
 
 ## Agora (o que está em andamento)
 
 - Branch **`nvidia-merge`**: o fork VIctory-NVIDIA foi juntado aqui e é o novo padrão.
   Ainda **não** foi para o `main` nem para o GitHub (`origin`): falta o usuário aprovar
   o push.
-- Escrevendo o README com o hardware real e as medições (abaixo) e fazendo o commit.
-- Próximo passo planejado: ver "Ideias / próximos passos".
+- README com o hardware real e as medições: feito (commit 75592a6).
+- Rodadas longas J/K/L: feitas (tabela abaixo).
+- Rodadas M/N (`VICTORY_PLACED_ORDER`): feitas, sem ganho (ver "Gargalo atual").
+- Nada rodando. Parado para o usuário decidir: push para o GitHub, padrão 540p × 720p,
+  e se ataco a espera CPU↔GPU (mudança funda, abaixo).
+- Na rodada M a janela do jogo foi fechada às 10:24:53 ("window closed" no log, sem crash):
+  provavelmente pelo usuário. Se fechar no meio, a rodada perde os dados.
 
 ## O PC
 
@@ -65,6 +70,15 @@ paginação: automático, 2 GB (pouco: ver abaixo).
 | **G** | **preset NVIDIA (Series S 540p), diag** | **18,1** | **13** | **32** | 4010 |
 | H | G + `-Mine` | 15,0 | 25 | 31 | 4907 |
 | **I** | **G com build `diag-zen5`** | **17,5** | 25 | **24** | 4404 |
+| J | preset NVIDIA, diag, 400 s (janela parada da prisão) | 16,8 | 32,5 | 19,8 | 4521 |
+| K | o mesmo com `diag-zen5` (mesma cena) | 17,3 | 29,5 | 20,9 | 4551 |
+
+| L | K em 720p (`-Resolution 720`) | 15,1 | 35,8 | 23,2 | 4509 |
+
+**720p:** −13 % de fps contra 540p, imagem mais nítida (cabelo menos serrilhado).
+
+**Conclusão Zen 5:** na mesma cena (J × K) o build `diag-zen5` dá +3 %, dentro do ruído.
+O "32 → 24 ms" de G × I era a cena diferente. Fica disponível, mas não é o caminho.
 
 Leituras:
 - `VICTORY_DISPLAY_MODE` não muda nada: o jogo continua desenhando em 3840x2160.
@@ -100,14 +114,41 @@ Leituras:
 - Testado e descartado antes (sessão anterior): tabelas esparsas (cena branca),
   compartilhar tabelas entre listas (perde o device).
 
+## Gargalo atual (Series S 540p, build Zen 5) e a ideia em teste
+
+Do log da rodada I (`logs\run-20261126-094117.log`): a thread que envia (ASYNC_SUBMIT)
+trabalha ~52 ms por frame, e **~22 ms disso esperando a GPU** ("settles" por "title
+memory read": "a fill of upload memory +0x1e0/+0x180" dentro de 0x8870000+0xae00000,
+uma faixa de 174 MB que 11 dispatches por frame (skinning) "declaram" escrever por uma
+view de tabela). O `VICTORY_CARD_STEPS=2` faria esse fill na placa, mas recusa com
+"a copy at its place in a list writes what it reads...". CPU e GPU ficam em série.
+
+**Testado (rodadas M e N, 10:16-10:34): `VICTORY_PLACED_ORDER=1` não ajuda.** A/B na mesma
+partida: 58,0 ms com × 58,3 sem. Com ela fixa (N, 17,0 fps) a recusa e a espera
+continuam (17,9 ms/frame). Motivo (lendo `plan` e `cut_for` em `card_steps.rs`): com
+`by_order` a recusa vem quando um passo *depois* da cópia "no lugar" mexe nos bytes
+dela; `cut_for` só resolve cortando a submissão entre listas, e só se esse passo
+estiver numa lista posterior. **Hipótese:** a cópia (na fila de constantes do jogo) e o
+fill que lê o que ela escreveu estão na *mesma* lista → nada a cortar.
+Próximo passo para isso: (a) diagnóstico em `plan`/`cut_for` contando "mesma lista ×
+lista posterior" para confirmar; (b) se confirmar, ou cortar a lista no meio, ou
+"encaminhar" a cópia: o fill que lê só bytes que a cópia escreveu lê da origem da
+cópia (src + deslocamento), que pode ir para a placa. Arriscado: conferir imagem.
+Ganho possível: os ~18-20 ms/frame de espera → ~38-40 ms/frame (25+ fps).
+
+Ideia original (para referência): `VICTORY_PLACED_ORDER=1` (`crates/victory-gpu/src/host/card_steps.rs`
+`placed_order`): só recusa se a cópia "no lugar" estiver *antes* na lista, e corta a
+submissão atrás dela. Desligada por padrão porque o autor nunca viu o caso; aqui ele
+aparece a cada frame. Aceita `VICTORY_AB`. Esperado: frame de ~57 → ~35 ms.
+Risco: só tem testes unitários; conferir imagem (corpos esticados, texturas) e device.
+
 ## Ideias / próximos passos (em ordem)
 
-1. Confirmar o ganho do build Zen 5 com a mesma cena: rodadas mais longas
-   (`-Seconds 400`) para chegar à janela parada da prisão, diag × diag-zen5. Se
-   confirmar, deixar `-Build diag-zen5` como padrão no `play-5070.ps1`.
-2. A GPU sobra: testar `-Resolution 720` (mais nítido); ver se o fps se mantém.
-3. CPU é o gargalo: olhar no log as linhas "preparing per frame" e "landing per frame"
-   para ver onde vão os 24-32 ms (veja `docs/findings.md`).
+1. ~~Build Zen 5~~ (feito: +3 %, ruído). ~~720p~~ (feito: −13 % fps, bem mais nítido).
+2. **A espera CPU↔GPU de ~18-20 ms/frame** (ver "Gargalo atual"): diagnóstico
+   mesma-lista × lista-posterior, depois cortar a lista ou encaminhar a cópia.
+3. Outras partes do frame (log, linhas "preparing per frame", "landing per frame",
+   "list calls translated"): a thread de envio trabalha ~30 ms/frame fora da espera.
 4. Rosto esbranquiçado: comparar com `-Quality` e com `VICTORY_NAN_SCRUB=0`.
 5. Pedir ao usuário: paginação fixa 32-48 GB (precisa de admin + reiniciar) e cache de
    shader da NVIDIA ≥ 10 GB.
