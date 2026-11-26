@@ -263,6 +263,11 @@ iguais à linha de base, ou seja: sem ganho próprio, mas não "pior". Repetir c
 `VICTORY_BETWEEN_POOL` em A/B (run 20261126-1741): na prisão, ~4.4k draws, 54.7 vs 54.5 ms, 53.2 vs 54.5 ms.
 Dentro do ruído. Fica desligado.
 
+Confirmado com o launcher corrigido (run 20261126-18xx): 25-26 fps, ~4.3-4.5k draws, `min_kb=64`.
+Agora o gargalo é a thread de submissão (36.9 ms/frame trabalhando; GPU ociosa 11 ms atrás dela).
+Entrar no gameplay com a tela bloqueada: `-Env 'VICTORY_KEYS=60:Enter,75:Enter,90:Enter,105:Enter'`
+(teclas por dentro do jogo, sem foco; só no build diag).
+
 ## Ideias / próximos passos (em ordem)
 
 1. ~~Build Zen 5~~ (feito: +3 %, ruído). ~~720p~~ (feito: −13 % fps, bem mais nítido).
