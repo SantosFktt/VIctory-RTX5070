@@ -52,7 +52,8 @@ $tuned = @{ VICTORY_ADAPTER = 'RTX' }
 # 18-33 ms each; frames 58.6 -> 55.3 ms in one A/B run (prison window, 2026-11-26).
 # -Env 'VICTORY_FORWARD_PLACED=0;VICTORY_PLACED_ORDER=0' turns them off.
 $tuned.VICTORY_FORWARD_PLACED = '1'; $tuned.VICTORY_PLACED_ORDER = '1'
-if ($Mine -or $Old) {
+# On by default since 2026-11-26 (prison, ~4.4k draws, with MIN_KB=64: 25-26 -> ~27 fps).
+if ($true) {
     # 16 hardware threads, shared with the title's own: the fork's thread counts were for a
     # 24-thread i9-12900K. Lists translated by 6 (8), descriptor records by 4 (6), views by 3 (4),
     # the title's bytes under shader writes by 4 (6), pipelines made by 8 (10).
