@@ -48,7 +48,8 @@ static SEEN: AtomicU64 = AtomicU64::new(0);
 /// copies, by other code of ours (read, write); untouched; lost (another
 /// protection took over); and the title's touches by time since the landing
 /// (under 5 ms, 33 ms, 100 ms, more).
-static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+const KERNEL: usize = 12;
 const PROBED: usize = 0;
 const TITLE_READ: usize = 1;
 const TITLE_WRITE: usize = 2;
@@ -96,7 +97,7 @@ pub(crate) fn landed(page: usize) {
 /// Probes taken by our own code first, to stand again (none now).
 static REARM: Mutex<Vec<(usize, Instant)>> = Mutex::new(Vec::new());
 /// Where our own code touched probes first: instruction, times.
-static SITES: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+static SITES: Mutex<Option<HashMap<[usize; 3], u64>>> = Mutex::new(None);
 
 /// Makes `page` a probe, first made at `since`.
 fn arm(page: usize, since: Instant) -> bool {
@@ -127,6 +128,41 @@ fn arm(page: usize, since: Instant) -> bool {
         p.remove(&page);
     }
     false
+}
+
+/// The kernel or the runtime is about to touch `[at, at + len)` (a file
+/// read, a change of mapping), which does not fault into a handler: the
+/// probes there are taken back first, counted as lost.
+pub(crate) fn clear(at: usize, len: usize) {
+    if !on() || len == 0 {
+        return;
+    }
+    let (from, to) = (at & !(PAGE - 1), at.saturating_add(len));
+    let pages: Vec<usize> = {
+        let mut probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = probes.as_mut() else {
+            return;
+        };
+        if p.is_empty() {
+            return;
+        }
+        let pages: Vec<usize> = if (to - from) / PAGE < p.len() {
+            (from..to).step_by(PAGE).filter(|q| p.contains_key(q)).collect()
+        } else {
+            p.keys().copied().filter(|q| (from..to).contains(q)).collect()
+        };
+        for q in &pages {
+            p.remove(q);
+        }
+        pages
+    };
+    for page in pages {
+        release(page);
+        if protection(page) == Some(PAGE_NOACCESS) {
+            protect(page, PAGE_READWRITE);
+        }
+        STATS[KERNEL].fetch_add(1, Relaxed);
+    }
 }
 
 /// Probes taken back lately, any way: a fault on one of them from a thread
@@ -180,14 +216,17 @@ fn install() {
                     drop(probes);
                     // Another thread faulted on the same probe first and is
                     // opening it, or has: this access is tried again.
+                    // Only when the page is open again: a page read-only for
+                    // a guard is the next handler's (tried again here, that
+                    // write faulted for ever: run 20261126-145158 hung).
                     if released(page) {
                         for _ in 0..1000 {
-                            if protection(page) != Some(PAGE_NOACCESS) {
-                                break;
+                            match protection(page) {
+                                Some(PAGE_READWRITE) => return EXCEPTION_CONTINUE_EXECUTION,
+                                Some(PAGE_NOACCESS) => std::hint::spin_loop(),
+                                _ => break,
                             }
-                            std::hint::spin_loop();
                         }
-                        return EXCEPTION_CONTINUE_EXECUTION;
                     }
                     return EXCEPTION_CONTINUE_SEARCH;
                 }
@@ -206,8 +245,30 @@ fn install() {
             // Ours first (the next refresh or landing). (Standing the probe
             // again for the title's later touches hung the title: run
             // 20261126-143039; not done.)
+            // Who called: the stack through the system's dispatch, our own
+            // frames after the copy's (callers of the copy, 3 of them).
+            let mut frames = [std::ptr::null_mut(); 40];
+            // SAFETY: a buffer of that many frames.
+            let n = unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(0, 40, frames.as_mut_ptr(), std::ptr::null_mut())
+            } as usize;
+            let mut key = [0usize; 3];
+            let mut k = 0;
+            let mut past = false;
+            for f in &frames[..n] {
+                let f = *f as usize;
+                if !ours(f) {
+                    past = true;
+                    continue;
+                }
+                // Our handler's own frames come before the system's.
+                if past && k < 3 {
+                    key[k] = f;
+                    k += 1;
+                }
+            }
             let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-            *sites.get_or_insert_with(HashMap::new).entry(at).or_default() += 1;
+            *sites.get_or_insert_with(HashMap::new).entry(key).or_default() += 1;
             drop(sites);
             if write { OURS_WRITE } else { OUR_COPY }
         } else if ours(at) {
@@ -254,7 +315,7 @@ pub(crate) fn log() {
         }
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.swap(0, Relaxed)).collect();
-    let mut sites: Vec<(u64, usize)> =
+    let mut sites: Vec<(u64, [usize; 3])> =
         SITES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().map(|(a, n)| (n, a)).collect();
     sites.sort_unstable_by(|a, b| b.cmp(a));
     let base = {
@@ -262,12 +323,19 @@ pub(crate) fn log() {
         // SAFETY: our own module.
         unsafe { GetModuleHandleW(std::ptr::null()) as usize }
     };
-    let sites: Vec<String> = sites.iter().take(4).map(|(n, a)| format!("victory.exe+{:#x} {n}x", a.wrapping_sub(base))).collect();
+    let sites: Vec<String> = sites
+        .iter()
+        .take(4)
+        .map(|(n, a)| {
+            let at: Vec<String> = a.iter().map(|f| format!("victory.exe+{:#x}", f.wrapping_sub(base))).collect();
+            format!("{n}x [{}]", at.join(" < "))
+        })
+        .collect();
     tracing::info!("read probe: our first touches at {}", sites.join(", "));
     tracing::info!(
         "read probe (VICTORY_READ_PROBE={}): {} pages probed after landings; touched by the title {} read {} written \
          (after <5 ms {}, <33 ms {}, <100 ms {}, later {}); by our own code first {} read {} [unused] {} written (made probes again); \
-         untouched for 2 s {}; taken over by another protection {}",
+         untouched for 2 s {}; taken over by another protection {}; taken back before the kernel or a mapping change {}",
         stride(),
         s[PROBED],
         s[TITLE_READ],
@@ -281,5 +349,6 @@ pub(crate) fn log() {
         s[OURS_WRITE],
         s[UNTOUCHED],
         s[LOST],
+        s[KERNEL],
     );
 }
