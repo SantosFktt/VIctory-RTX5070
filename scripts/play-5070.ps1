@@ -65,11 +65,11 @@ if ($Mine -or $Old) {
     # Dynamic descriptor slots given back as soon as a submission has run (draw.rs
     # `slots_at_landing`): on Series X at full size, 0 tables refused against 3,000 a frame.
     $tuned.VICTORY_SLOTS_AT_LANDING = '1'
+}
 # Copies of title buffers from 64 KiB up in the card's memory (default 1 MiB): the prison,
 # ~4.4k draws, 18-19 fps -> 25-26 fps, picture right (runs 20261126-1704/1712).
 # -Env 'VICTORY_CARD_BUFFERS_MIN_KB=1024' is the old size.
 $tuned.VICTORY_CARD_BUFFERS_MIN_KB = '64'
-}
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 # Every run's log kept in logs\, for measuring (crates\victory-core\src\logging.rs).
 $logs = Join-Path $PSScriptRoot '..\logs'
