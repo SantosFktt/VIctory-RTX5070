@@ -370,6 +370,23 @@ impl State {
     /// slots out, and up to 4,900 draws a frame went without their tables.
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
+    /// The submission of this list (detached from the title's,
+    /// `crate::list::Detached`) has run and landed: the dynamic slots its
+    /// tables were made in go back now (`VICTORY_SLOTS_AT_LANDING=1`). The
+    /// list itself is reset only `VICTORY_BURY_LAG` flights later (about
+    /// two frames), and the slots it held until then: three frames of
+    /// tables at once ran the 262,144 slots out (run 2026-11-26 02:26).
+    /// Nothing records into a detached state any more.
+    pub(crate) fn slots_landed(&mut self) {
+        for (heap, first, n) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, first, n);
+        }
+        self.fresh_tables.clear();
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.tables_gone = true;
+    }
+
     pub(crate) fn tables_done(&mut self) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
@@ -3154,9 +3171,13 @@ impl State {
     ) -> Few<(u8, u32), 16> {
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         let mut fresh: Few<u8, 16> = Few::default();
+        #[cfg(feature = "diagnostics")]
+        let mut fresh_cbv: Few<u8, 16> = Few::default();
         for u in used.iter().filter(tables).filter(|u| u.kind == ResourceType::Cbv) {
             if !fresh.contains(&u.slot) {
                 fresh.push(u.slot);
+                #[cfg(feature = "diagnostics")]
+                fresh_cbv.push(u.slot);
             }
         }
         // Tables reaching past a host heap smaller than the title's (the
@@ -3297,6 +3318,79 @@ impl State {
                 }
                 made.push((slot, first * 32));
                 continue;
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                // Measuring what sharing tables across lists would save.
+                use crate::copystat::{C, add};
+                static SEEN: std::sync::Mutex<(u64, Option<std::collections::HashMap<(u64, u32, u64), usize>>)> =
+                    std::sync::Mutex::new((u64::MAX, None));
+                add(C::FreshTables, 1);
+                add(C::FreshSlots, u64::from(n));
+                if fresh_cbv.contains(&slot) {
+                    add(C::FreshCbvTables, 1);
+                    add(C::FreshCbvSlots, u64::from(n));
+                } else {
+                    add(C::FreshPastTables, 1);
+                    add(C::FreshPastSlots, u64::from(n));
+                }
+                let mut named: Few<u32, 32> = Few::default();
+                for u in entries() {
+                    let k = u.table_offset_dwords / 8;
+                    if !named.contains(&k) {
+                        named.push(k);
+                    }
+                }
+                add(C::FreshNamed, (named.len() + selected.len()) as u64);
+                let low = named.iter().copied().chain(selected.first().copied()).min().unwrap_or(0);
+                add(C::FreshSpanSlots, u64::from(n - low));
+                if low > 0 {
+                    add(C::FreshLateTables, 1);
+                }
+                if n > 64 {
+                    add(C::FreshBigTables, 1);
+                    add(C::FreshBigSlots, u64::from(n));
+                    add(C::FreshBigSpanSlots, u64::from(n - low));
+                    add(C::FreshBigNamed, (named.len() + selected.len()) as u64);
+                    // A few of them, to see what makes them big.
+                    static SHOWN: AtomicU64 = AtomicU64::new(0);
+                    if SHOWN.fetch_add(1, Ordering::Relaxed) % 4096 == 0 {
+                        let mut what: Vec<(u32, String)> = entries()
+                            .map(|u| (u.table_offset_dwords / 8, format!("{:?}/{}", u.kind, u.stride)))
+                            .collect();
+                        what.sort();
+                        what.dedup();
+                        tracing::info!(
+                            n,
+                            low,
+                            slot,
+                            compute,
+                            cbv = fresh_cbv.contains(&slot),
+                            pipeline = format_args!("{:#x}", self.pipeline),
+                            title_index = ?heap.index(table),
+                            count = host.count(),
+                            ?what,
+                            "big fresh table"
+                        );
+                    }
+                }
+                if !selected.is_empty() {
+                    add(C::FreshIndexedSlots, u64::from(n));
+                }
+                let me = std::ptr::from_ref(self) as usize;
+                let frame = crate::queue::presented();
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.0 != frame {
+                    seen.0 = frame;
+                    seen.1.get_or_insert_with(Default::default).clear();
+                }
+                let by = *seen.1.get_or_insert_with(Default::default).entry(key).or_insert(me);
+                if by != me {
+                    add(C::FreshSeenSlots, u64::from(n));
+                    if entries().all(|u| u.kind != ResourceType::Cbv) {
+                        add(C::FreshSeenPlainSlots, u64::from(n));
+                    }
+                }
             }
             let Some(first) = host.dynamic(n) else {
                 // No room: the draw must not run with the title's own
@@ -4100,6 +4194,29 @@ struct FreshTable {
 /// through again at every draw).
 fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
+}
+
+/// Whether a landed flight's lists give their dynamic slots back at once
+/// ([`State::slots_landed`], `VICTORY_SLOTS_AT_LANDING=1`; off unless asked
+/// for). With `VICTORY_AB` naming it, on and off while the title runs.
+///
+/// RTX 5070, the prison window after the opening cutscene (A/B run
+/// 2026-11-26 02:32, then on alone): off, 11,000-13,300 tables asked a frame
+/// with 257,000 slots, 3,000 refused, 1,000-1,550 indirect draws dropped
+/// ("prepare failed"), 41 ms searching; on, 9,500 tables with 72,000 slots
+/// (the refused indirect draws asked again and again), none refused, none
+/// dropped, 1.7 ms searching, and the yard outside the window drawn. Those
+/// draws cost the card 74 → 141 ms a frame (8 → 5 fps).
+pub(crate) fn slots_at_landing() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_SLOTS_AT_LANDING")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SLOTS_AT_LANDING"))
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The

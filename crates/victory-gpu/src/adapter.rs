@@ -94,3 +94,28 @@ mod tests {
         assert!(p.dedicated > 0);
     }
 }
+
+#[cfg(test)]
+mod heap_probe {
+    /// The largest shader-visible view heap the picked card makes.
+    #[test]
+    fn largest_view_heap() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(p) = super::pick() else { return };
+        let a = super::plain(&p).unwrap();
+        let mut d: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut d).unwrap() };
+        let d = d.unwrap();
+        let fits = |n: u32| unsafe {
+            d.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: n,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).is_ok()
+        };
+        let (mut lo, mut hi) = (1u32, 1u32 << 24);
+        while lo < hi { let m = lo + (hi - lo + 1) / 2; if fits(m) { lo = m } else { hi = m - 1 } }
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        unsafe { d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size_of_val(&o) as u32).unwrap() };
+        eprintln!("largest view heap: {lo}; binding tier {:?}", o.ResourceBindingTier);
+    }
+}

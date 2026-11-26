@@ -77,3 +77,12 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# The diag build made for one PC (scripts\build-5070.ps1, which adds
+# `-C target-cpu=znver5` for the Ryzen 7 9800X3D): the whole program optimized
+# as one (fat LTO, one code generation unit), in target\diag-zen5 so that
+# target\diag stays the build to compare with. Not for other processors.
+[profile.diag-zen5]
+inherits = "diag"
+lto = "fat"
+codegen-units = 1

@@ -1430,7 +1430,14 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        // A capped heap (NVIDIA: 1,000,000 views): the dynamic slots come
+        // out of the title's. `VICTORY_DYNAMIC_SLOTS` may take more of them
+        // (the log's "highest title view slot mirrored" says how many the
+        // title uses), up to all but 600,000.
+        return std::env::var("VICTORY_DYNAMIC_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(DYNAMIC, |n| n.clamp(DYNAMIC, null.saturating_sub(600_000).max(DYNAMIC)));
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
@@ -1689,6 +1696,24 @@ impl HostHeap {
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            // How they ran out: too few free in all, or free but in pieces.
+            static REFUSED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+            use std::sync::atomic::Ordering::Relaxed;
+            let free = self.free.load(Relaxed);
+            REFUSED[usize::from(enough)].fetch_add(1, Relaxed);
+            REFUSED[2].fetch_max(n as u64, Relaxed);
+            let all = REFUSED[0].load(Relaxed) + REFUSED[1].load(Relaxed);
+            if all.is_power_of_two() && all >= 1024 {
+                tracing::info!(
+                    all,
+                    too_few = REFUSED[0].load(Relaxed),
+                    in_pieces = REFUSED[1].load(Relaxed),
+                    longest = REFUSED[2].load(Relaxed),
+                    free,
+                    of = self.dynamic,
+                    "dynamic descriptor slots refused since the start"
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1704,6 +1729,7 @@ impl HostHeap {
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
     }
+
 
     /// The title slots this heap has host slots for; fewer than the title's
     /// when the host caps its size.
@@ -2971,6 +2997,15 @@ impl HostHeap {
                 );
             }
             return None;
+        }
+        // Diagnostic (capped heaps): the highest title slot mirrored, in steps
+        // of 16,384, so that `VICTORY_DYNAMIC_SLOTS` can take what lies above.
+        {
+            static HIGHEST_IN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let was = HIGHEST_IN.fetch_max(index, std::sync::atomic::Ordering::Relaxed);
+            if index > was && index >> 14 != was >> 14 {
+                tracing::info!(index, count = self.count, "highest title view slot mirrored so far");
+            }
         }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };

@@ -260,6 +260,17 @@ fn fresh_list() -> Option<crate::host::HostList> {
     }
 }
 
+/// The submission of these detached lists has run and landed: the dynamic
+/// descriptor slots their tables were made in go back now
+/// ([`crate::draw::State::slots_landed`]); the host lists, their upload
+/// memory and the rest wait for [`recycle`], the bury lag later.
+#[cfg(windows)]
+pub(crate) fn slots_landed(lists: &mut [Detached]) {
+    for d in lists {
+        d._state.slots_landed();
+    }
+}
+
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and

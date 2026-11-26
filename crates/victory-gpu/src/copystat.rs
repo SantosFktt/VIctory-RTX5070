@@ -129,8 +129,37 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Tables made afresh in dynamic slots and their slots; of them, the
+    /// ones another list made in the same frame with the same records (what
+    /// sharing tables across lists would save), and of those the ones
+    /// without a constant buffer (whose bytes are copied per list).
+    FreshTables,
+    FreshSlots,
+    FreshSeenSlots,
+    FreshSeenPlainSlots,
+    /// Of the fresh tables: split by CBV vs past-host-limit.
+    FreshCbvTables,
+    FreshCbvSlots,
+    FreshPastTables,
+    FreshPastSlots,
+    /// Of the fresh tables: the slots their shaders name (entries and
+    /// indices picked), the tables of over 64 slots and their slots, and the
+    /// slots of tables a shader picks from by index.
+    FreshNamed,
+    FreshBigTables,
+    FreshBigSlots,
+    FreshIndexedSlots,
+    /// Of the fresh tables: the slots from the lowest named entry to the
+    /// highest (what a table made from its first named entry on would
+    /// take), and the tables whose lowest named entry is past 0.
+    FreshSpanSlots,
+    FreshLateTables,
+    /// Of the big ones (over 64 slots): their span slots and named slots.
+    FreshBigSpanSlots,
+    FreshBigNamed,
 }
-const COUNTERS: usize = 80;
+const COUNTERS: usize = 96;
+const _: () = assert!(C::FreshBigNamed as usize + 1 <= COUNTERS, "copystat: COUNTERS is too small");
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
@@ -1203,6 +1232,28 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::PaceUs as usize]),
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
+    );
+    tracing::info!(
+        "fresh tables per frame: {:.0} tables {:.0} slots; made by another list this frame too: {:.0} slots, \
+         {:.0} of them without a constant buffer; {:.0} CBV tables {:.0} slots; {:.0} past-limit tables {:.0} slots; \
+         {:.0} slots named by shaders; {:.0} tables over 64 slots with {:.0} slots; {:.0} slots in tables picked from by index; \
+         from the lowest named entry on: {:.0} slots ({:.0} tables start past 0), the big ones {:.0} slots of which {:.0} named",
+        c[C::FreshTables as usize],
+        c[C::FreshSlots as usize],
+        c[C::FreshSeenSlots as usize],
+        c[C::FreshSeenPlainSlots as usize],
+        c[C::FreshCbvTables as usize],
+        c[C::FreshCbvSlots as usize],
+        c[C::FreshPastTables as usize],
+        c[C::FreshPastSlots as usize],
+        c[C::FreshNamed as usize],
+        c[C::FreshBigTables as usize],
+        c[C::FreshBigSlots as usize],
+        c[C::FreshIndexedSlots as usize],
+        c[C::FreshSpanSlots as usize],
+        c[C::FreshLateTables as usize],
+        c[C::FreshBigSpanSlots as usize],
+        c[C::FreshBigNamed as usize],
     );
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
