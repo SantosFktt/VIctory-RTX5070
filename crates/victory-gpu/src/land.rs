@@ -133,6 +133,8 @@ pub(crate) fn spent(which: usize, from: std::time::Instant) -> std::time::Instan
 
 /// For the frame-rate line: where landing went, per frame.
 pub(crate) fn log(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    crate::readprobe::log();
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {
         tracing::info!(
@@ -649,6 +651,10 @@ unsafe fn piece_at(
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
+            #[cfg(feature = "diagnostics")]
+            if beside.is_none() && crate::readprobe::on() {
+                crate::readprobe::landed((title + from) & !(PAGE - 1));
+            }
             if beside.is_some() {
                 let page = (title + from) / PAGE;
                 // (Two parts in one page.)

@@ -2269,6 +2269,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Buffers between copies taken from their pool, and their sizes
+    /// ([`place::between_pool`]): given back at the reset.
+    betweens: Vec<(ID3D12Resource, u64)>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3240,6 +3243,22 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// LOCAL (RTX 5070): whether the host lists of landed flights are reset by
+/// the helper thread (`late_helper`) instead of the submitting thread after
+/// each send (`VICTORY_LAND_ASIDE=1`; under `VICTORY_AB` too). The submitting
+/// thread is the one a frame waits for; the reset and drop of a list's
+/// steps, descriptor slots and uploads was 5-13 % of its samples (prison
+/// window profile). A list reset later only means a fresh one is made
+/// meanwhile.
+fn land_aside() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LAND_ASIDE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ASIDE").is_some_and(|v| v != "0"))
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -5210,6 +5229,15 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
+        if land_aside() {
+            // The helper resets them, beside this thread.
+            let mut line = line();
+            if !line.poke {
+                line.poke = true;
+                LINE_MOVED.notify_all();
+            }
+            return;
+        }
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
     }
@@ -6241,7 +6269,9 @@ impl HostList {
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let betweens = std::mem::take(&mut self.deferred().betweens);
         *self.deferred() = Deferred::default();
+        place::give_betweens(betweens);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6695,6 +6725,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.betweens.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()

@@ -2,12 +2,13 @@
 
 > **Para a próxima IA:** este arquivo é atualizado a cada passo. Leia tudo antes de
 > mexer. Responda ao usuário em português, curto. Ele quer ciclos autônomos:
-> medir → mudar → compilar → testar no jogo → comparar. Pare para perguntar só antes
+> medir → mudar → compilar → testar no jogo → comparar. Meta de produto agora: continuar
+> até o jogo sustentar 30 quadros e a imagem ficar nítida. Pare para perguntar só antes
 > de algo arriscado (mexer no sistema, publicar no GitHub, rodar código de terceiros
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-11-26 12:05.
+Última atualização: 2026-11-26 12:29.
 
 ## Agora (o que está em andamento)
 
@@ -56,6 +57,39 @@
 - Rodadas M/N (`VICTORY_PLACED_ORDER`): feitas, sem ganho (ver "Gargalo atual").
 - Antes disto: parado para o usuário decidir padrão 540p × 720p
   (ainda em aberto).
+- **Teste exploratório `VICTORY_LAND_THREADS=8` (11:46-11:51): inconclusivo, não mudar padrão.**
+  O modo de 8 threads funcionou e a imagem chegou a 4.477 draws/frame; a amostra final
+  ficou em 51,0 ms (19,6 fps), cópia de volta 16,7 ms, espera por listas no ar 2,2 ms,
+  landing merge 5,58 ms (27,57 ms agregados nos threads). Porém a cena estava progredindo /
+  streaming, com variação de draws e cargas; não é comparação A/B confiável com 4 threads.
+  Na primeira tentativa (4 threads, 11:42), o jogo avançou para área de carregamento/menu
+  e a medição foi descartada. Próxima ação: repetir A/B com a mesma cena parada, ou fazer
+  `VICTORY_AB` nas opções 4/8 se suportado para `LAND_THREADS`; não inferir ganho de fps.
+  Build diag existente e testes `cargo test --locked -p victory-gpu --features diagnostics land::`
+  passaram: 7 ok, 1 ignored. Jogo ainda aberto após o teste: fechar normalmente quando usuário
+  terminar, não interromper uma sessão em andamento.
+- Meta adicionada pelo usuário: continuar até **30 fps sustentados com imagem nítida**.
+  Não declarar sucesso com a tela de loading: nela o contador mostra 30 fps, mas só 9-11
+  draws/frame. A cena de jogo atual chegou a ~19 fps e 4.4-4.6k draws; print em
+  `%TEMP%\victory-shot.png` confirma que o render está ativo, embora esteja suave/embaçado.
+- A/B `VICTORY_HEAP_PASS_ASIDE` terminou: fases ligadas e desligadas variaram 51-53 ms,
+  sem ganho reproduzível; não alterar padrão. Em sessão posterior, AB começou no menu e passou
+  por cutscene/loading com draws baixos; esses dados não servem para otimização. Não continuar
+  automaticamente apertando Enter: pode avançar a cena e destruir a condição experimental.
+- Em seguida, alterei a chave local `VICTORY_AB` para testar em ciclo completo
+  `VICTORY_HEAP_PASS_ASIDE` + `VICTORY_LAND_THREADS`; build diag já existe. Mas o jogo atual
+  foi iniciado antes dessa alteração, então o A/B de threads não será aplicado nessa sessão.
+  Precisa reabrir para valer; não matei o processo. A fase 13 inicial da execução anterior
+  (30 fps, 11 draws) era tela inicial e foi descartada, não sucesso. Em gameplay real: ~19 fps,
+  4.4k draws e ~52 ms. O print mostra imagem de gameplay, ainda suave; falta comparar resolução.
+- **Sessão atual (12:24, usuário explicou: apertar A ao abrir e aguardar):** envio automático do
+  primeiro A não chegou; com `scripts\shot.ps1 -Enter 1` (Enter mapeia A) a cena avançou para
+  cutscene/prologue e ~5.0k draws. Captura atual mostra a cena de trás da personagem com o título
+  “PROLOGUE”; game real, não loading, mas 14 fps / 70 ms. Log `logs\run-20261126-122447.log`.
+  Inicializada com `-Resolution 720`; 720p ainda não foi medido em janela estável. A opção A/B não
+  entrou para este launch. Mantive a janela aberta.
+- Build release passou, mas não foi usado porque descarta diagnósticos, incluindo a lista de
+  shaders ray tracing a pular. Build diag passou também.
 - Na rodada M a janela do jogo foi fechada às 10:24:53 ("window closed" no log, sem crash):
   provavelmente pelo usuário. Se fechar no meio, a rodada perde os dados.
 
@@ -178,6 +212,40 @@ Ideia original (para referência): `VICTORY_PLACED_ORDER=1` (`crates/victory-gpu
 submissão atrás dela. Desligada por padrão porque o autor nunca viu o caso; aqui ele
 aparece a cada frame. Aceita `VICTORY_AB`. Esperado: frame de ~57 → ~35 ms.
 Risco: só tem testes unitários; conferir imagem (corpos esticados, texturas) e device.
+
+## Sessão 13:00-13:55 (perfil de CPU, A/B na mesma partida, prólogo ~4,4k draws)
+
+Todos sem ganho fora do ruído (fases de 30 s, ~51-54 ms com e sem):
+- `VICTORY_WIDE_SPIN` (agora aceita `VICTORY_AB`: 50 µs × 0).
+- `VICTORY_LATE_WAIT_LISTS=512`.
+- `VICTORY_BETWEEN_POOL=1` (novo, `host/place.rs`): reaproveita os buffers "between"
+  em vez de criar um committed + MakeResident por cópia. Tira ~12 % das amostras das threads
+  de lista, mas elas não limitam o frame.
+- `VICTORY_LAND_ASIDE=1` (novo, `host.rs`): o reset das listas pousadas vai para a thread
+  auxiliar.
+- `VICTORY_WIDE_THREADS=N` (novo, `shadow.rs`): ainda não medido.
+Perfil (`VICTORY_PROFILE=230,260,5,<arquivo>` + `scripts\profile-report.ps1`, que resolve
+símbolos pelo PDB): o processo gasta ~400 ms de CPU por frame de 50 ms (≈8 núcleos).
+Threads de lista: 40 % ociosas. A thread de envio: 17 % ociosa esperando trabalho.
+As threads do jogo passam 87 % em espera do sistema. **Conclusão:** nenhum ponto quente
+único; o frame é uma cadeia em série jogo → tradução → envio → pouso. Para chegar a 30 fps
+é preciso mudar a arquitetura (paralelizar o envio por submissão, ou pousar menos), não
+ajustar parâmetros.
+
+## Sonda de leitura (14:20-14:45): a CPU do jogo lê o que a GPU escreveu?
+
+`VICTORY_READ_PROBE=64` (novo, `readprobe.rs`, só no diag, desligado por padrão): após o pouso,
+1 página em 64 fica PAGE_NOACCESS e o primeiro acesso é contado.
+Rodada `run-20261126-142243.log` (~1 min de gameplay, 6 linhas, ~500 sondas/linha):
+- **jogo tocou antes de nós: 1-7 de ~500 (~1 %)**;
+- **o nosso próprio código tocou primeiro: ~99 %** (cópias seguras: próximo pouso ou refresh);
+- nenhuma sonda ficou 2 s intocada.
+Leitura: entre um pouso e o próximo uso nosso, a CPU do jogo quase nunca lê esses bytes, o que
+reforça a ideia de dados de GPU para GPU. Falta saber qual código nosso toca primeiro (o log de
+endereços foi adicionado).
+**Perigo:** a sonda derruba o jogo (crash em 1 min na 1ª rodada; travamento no carregamento na 2ª
+e na 3ª, `AppHangB1`). Provável acesso de kernel/driver à página sem acesso. Não usar sem antes
+excluir esses acessos.
 
 ## Ideias / próximos passos (em ordem)
 

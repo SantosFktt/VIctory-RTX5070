@@ -335,10 +335,65 @@ impl HostList {
 
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        let size = len.next_multiple_of(1 << 16);
+        if between_pool() {
+            let kept = BETWEENS.lock().unwrap_or_else(|e| e.into_inner()).take(size);
+            let buffer = match kept {
+                Some(b) => b,
+                None => {
+                    let b = host.uav_buffer(size)?;
+                    name(&b, || "bytes between copies".into());
+                    b
+                }
+            };
+            self.deferred().betweens.push((buffer.clone(), size));
+            return Some(buffer);
+        }
+        let buffer = host.uav_buffer(size)?;
         name(&buffer, || "bytes between copies".into());
         self.keep(&buffer);
         Some(buffer)
+    }
+}
+
+/// LOCAL (RTX 5070): whether the buffers of [`HostList::between`] are kept
+/// for the next list when their list is reset, instead of a committed
+/// buffer made (and made resident) for every copy at its place
+/// (`VICTORY_BETWEEN_POOL=1`; under `VICTORY_AB` too). The profile of the
+/// prison window had `uav_buffer` and `MakeResident` at 12 % of the list
+/// threads' samples, all from here. At the reset every submission of the list
+/// has run, and a buffer is back in the common state after its submission.
+pub(super) fn between_pool() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_BETWEEN_POOL") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BETWEEN_POOL").is_some_and(|v| v != "0"))
+}
+
+/// The most bytes of [`BETWEENS`] kept while no list holds them.
+const BETWEENS_MOST: u64 = 256 << 20;
+
+/// Buffers of [`HostList::between`] no list holds, by size.
+static BETWEENS: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+/// A list is reset: its buffers between copies go back to [`BETWEENS`].
+pub(super) fn give_betweens(betweens: Vec<(ID3D12Resource, u64)>) {
+    if betweens.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = BETWEENS.lock().unwrap_or_else(|e| e.into_inner());
+        for (b, size) in betweens {
+            if let Some(b) = spare.give(b, size, BETWEENS_MOST) {
+                freed.push(b);
+            }
+        }
+    }
+    for b in freed {
+        retire_resource(b);
     }
 }
 

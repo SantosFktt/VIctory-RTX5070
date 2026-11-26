@@ -65,6 +65,8 @@ pub mod queue;
 pub mod replay;
 pub mod resource;
 pub mod root;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod readprobe;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
