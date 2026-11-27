@@ -36,9 +36,15 @@
 - **Riscos:** `vfx_triangleClip:CS_CollectTriangles_Meshlets` fica com 32.900 B de groupshared
   (validador reclama de >32.768; o driver aceitou). Se a aproximação errar num laço, o teto de
   1M iterações (`LOOP_LIMIT`) evita trava mas pode deixar o dispatch caro.
-- **Pendente:** teste visual no jogo (água/debaixo d'água/reflexos), conferir no log que
-  "host pipeline refused" sumiu e o custo em ms/frame. O cache de shaders vai retraduzir tudo
-  na 1ª execução (chave nova).
+- **No jogo (`logs\run-20261127-123500.log`, Series X 1080p + DLSS Quality, `diag-zen5`):**
+  0 "host pipeline refused", 0 device lost em ~1 h. 6 de 8 já usados (`first bind`):
+  `02384a60` (DefragHeap, antes descartado todo frame), `369cbe90`, `2da4beb3`, `2cc4c197`
+  (reflexo), `5dc3b259` e `6f225b64` (água). Ainda não vistos: `926c46ba` (debaixo d'água,
+  precisa mergulhar) e `6b82bc7d` (meshlets). **Usuário confirmou: água ok.** FPS:
+  25,0–26,4 fps em 4,1–4,3k draws (antes 22,3–25,5 em 4,4–4,7k), 30–36 fps em 2–3,6k draws.
+  Os ~330–470 draws/frame "dropped without a host pipeline (0 being made)" já existiam
+  (29 "pipeline creation method that is not implemented"), não são regressão.
+  1ª execução retraduz o cache (chave nova): ~2 min de carga com draws descartados.
 
 ## DLSS 4 Super Resolution + anti-stutter de shaders (2026-11-27)
 
