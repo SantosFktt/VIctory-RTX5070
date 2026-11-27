@@ -8,11 +8,14 @@ set up and built for **one PC: a GeForce RTX 5070 with a Ryzen 7 9800X3D and
 AMD fork it started from) and
 [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
 (the same card and processor; its README follows below, from "Built from many
-projects"), with this PC's own build and launcher on top.
+projects"), with ports from
+[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) and
+this PC's own work on top: an NVIDIA DLSS 4 bridge, no refused pipelines on a
+32-lane card, and the build and launcher for this machine.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's developer
-or publisher.
+**This repository contains no game files, code or assets**, and no NVIDIA DLSS
+runtime either. You need your own copy of the game. It is not affiliated with or
+endorsed by the game's developer or publisher, or by NVIDIA.
 
 ## The PC
 
@@ -27,7 +30,107 @@ or publisher.
 The processor's own Radeon graphics is in the PC too; the layer is told to use
 the RTX 5070 (`VICTORY_ADAPTER=RTX`).
 
-## Where it stands on this PC (2026-11-26)
+## Where it stands on this PC (2026-11-27)
+
+The prologue, under player control, `diag` build made for Zen 5
+(`-Build diag-zen5`). Frame rates are read from the layer's own frame line and
+grouped by how many draws the frame had, because the scene changes between runs.
+No frame generation and no Smooth Motion in any number here.
+
+| Draws a frame | Series S, DLSS 4 Quality (720p to 1080p) | Series X, DLSS 4 Quality (720p to 1080p) |
+|---|---|---|
+| 3,000-4,000 | **29.5 fps** | 25.5 fps |
+| 4,000-5,000 | **27.4 fps** | 22.5 fps |
+| 5,000-6,000 | **26.1 fps** | 19.9 fps |
+| over 6,000 | **20.6 fps** | 15.0 fps |
+| CPU preparing a frame | 21-28 ms | 26-43 ms |
+
+Other setups, same place (the prison):
+
+| Setup (`scripts\play-5070.ps1 ...`) | fps | Frame |
+|---|---|---|
+| Series S, world at 720p, the title's own upscaler (the default) | 28.4-29 | 34.6-35.2 ms |
+| Series S, world at 540p (`-Resolution 540`) | 30 | |
+| Series X, 810p to 1080p (`-SeriesX`) | 25 | 40.2 ms |
+| Series X, native 1080p (`-SeriesX -Resolution 1080`) | 22.5-23 | 44.3 ms |
+| Series X at 4K, as the 7900 XTX fork ran it (`-Old`) | 5 | 200 ms |
+
+- **Stability:** no device loss and no crash in sessions of about an hour with
+  the defaults, and 0 pipelines refused by the card.
+- **In action** (the heist section) the frame rate falls to 16-22 fps on
+  Series X: the thread that sends submissions works about 41 ms a frame, spread
+  over many small steps with no single hot spot. Series S is much lighter on the
+  CPU for the same number of draws.
+- **Known faults:** ray tracing is mostly off (rays end at the root and the
+  resolve passes are skipped), so some rooms are too dark or too hazy. About
+  330-470 draws a frame are dropped, from 29 pipelines made by a method the layer
+  does not have yet. The first run after a translator change re-translates the
+  shader cache (about 2 minutes of loading). Memory reaches 33-35 GB private,
+  more than the RAM: give Windows a fixed page file (below).
+
+## What this fork adds
+
+Every change is behind its own `VICTORY_*` switch, so it can be compared on
+against off; those below are on in `scripts\play-5070.ps1` unless said.
+
+1. **NVIDIA DLSS 4 Super Resolution, in Rust** (`-Dlss <mode>`, `VICTORY_DLSS`,
+   `crates/victory-hle/src/modules/dlss.rs`). The title calls AMD FidelityFX
+   through `amd_fidelityfx_loader_xbox.dll`; the layer implements that DLL's
+   `ffxCreateContext`, `ffxConfigure`, `ffxQuery`, `ffxDispatch` and
+   `ffxDestroyContext` on NVIDIA NGX, so DLSS 4 (Transformer model, preset K)
+   upscales in FSR's place. Modes: `dlaa`, `quality`, `balanced`, `performance`,
+   `ultra-performance`. NVIDIA's DLL records into the layer's own command lists,
+   between the barriers and heaps the layer tracks
+   (`crates/victory-gpu/src/external.rs`). `nvngx_dlss.dll` is not in this
+   repository: point `-DlssDir` (or `VICTORY_DLSS_DIR`) at a folder that has it.
+   A test on the card, `ngx_d3d12_parameter_vtable_and_dlss_lifecycle`, checks
+   the NGX parameter table and a full create and evaluate.
+2. **No compute program refused on a 32-lane card** (`VICTORY_WAVE_LDS_LOOSE`,
+   `crates/victory-shader`). Eight compute programs still came out 64 lanes wide,
+   and the RTX 5070 refused them (`0x80070057`): the water volumetrics, the
+   reflections, the heap defrag (dropped every frame), particle visibility and
+   triangle clipping. Belobug's wave64-to-wave32 passes are ported, with a
+   translator version in the shader cache key; the programs that are still 64
+   lanes wide are then split into two 32-lane waves anyway, approximate inside
+   their shared-memory regions. Over all 25,689 programs exactly 28 change, all of
+   them refused before: compute pipelines 2,648 to 2,676. In the game the water is
+   right and no pipeline is refused.
+3. **Submissions no longer wait for the card** (`VICTORY_FORWARD_PLACED`,
+   `VICTORY_PLACED_ORDER`, `crates/victory-gpu/src/host/place.rs`,
+   `card_steps.rs`). A fill of constants that read bytes a copy had just written
+   at its place now reads that copy's own buffer: the wait for title memory went
+   from 18-33 ms a frame to 0.
+4. **Belobug's descriptor ports, measured here** (`VICTORY_PORT_DESCRIPTORS`,
+   `VICTORY_PORT_JOURNAL`): heap sync 9.6 to 3.4-4.0 ms a frame, and its wait
+   2.3 to 0.05 ms.
+5. **Series X at 1080p or 1440p output** (`-SeriesX`, `-Output`,
+   `VICTORY_OUTPUT`, `crates/victory-loader/src/resolution.rs`): before, Series X
+   drew at 4K on this card whatever the screen.
+6. **No multi-second hitches when shaders are new** (`VICTORY_PIPELINE_WAIT_MS=8`):
+   the NVIDIA preset waited up to 10 s for a pipeline being made, frames of 30 ms
+   to 1.2 s while 3,400 new shaders were made. One-off screen and lighting passes
+   are still waited for (`VICTORY_SCREEN_WAIT_MS`).
+7. **No rainbow skin** (`VICTORY_TEXTURE_NO_WAIT=0`): a texture refresh waits for
+   the runtime's remapping, 0-0.5 ms a frame.
+8. **Smaller fixes:** 60 fps menus and videos and no 30 fps cap in the world
+   (`VICTORY_FRAME_INTERVAL_MS`), texture uploads in the prelude of a submission
+   (`VICTORY_PRELUDE_TEXTURES`), and indoor light that adapts smoothly
+   (`VICTORY_AMBIENT_SETTLE`).
+
+Measured here and left **off**:
+
+- Belobug's constant heaps in place (`VICTORY_PORT_CONSTANTS`, `VICTORY_PORT_CBV`):
+  the CPU gains about 4 ms, but every read of that heap then crosses PCIe, and
+  the GPU went from about 28 to 114 ms a frame (9 fps). A 7900 XTX's 96 MB cache
+  hides that; a discrete NVIDIA card does not.
+- The copy queue (`VICTORY_UP_QUEUE`): less GPU busy, slower copies.
+- Memory residency (`VICTORY_RESIDENCY`): 2.7-3.1 GB less RAM, but with a small
+  page file textures arrive late. Turn it on after setting the page file below.
+
+`HANDOFF.md` (in Portuguese) is the work diary: every measurement with its
+command and log.
+
+## Earlier measurements (2026-11-26, before the ports above)
 
 Diagnostics builds, the prologue (the prison corridors and window):
 
@@ -88,8 +191,13 @@ scripts\play-5070.ps1                       # the title in victory.toml's game_d
 `scripts\play-5070.ps1` is `scripts\play-nvidia.ps1` (below) with the RTX 5070
 picked and the log written to `logs\`. Its switches:
 
-- `-Resolution 720` (or 480, 540; `-SeriesX -Resolution 1080`): the height the
-  world is drawn at. The default is 540 on Series S.
+- `-Resolution 540` (or 480, 720; with `-SeriesX` also 810, 900, 1080): the height the
+  world is drawn at. The default is 720 on Series S.
+- `-SeriesX`: the Series X profile, output 1920x1080 (`-Output 1440` for
+  2560x1440), world at 810p unless `-Resolution` says otherwise.
+- `-Dlss quality` (or `dlaa`, `balanced`, `performance`, `ultra-performance`)
+  with `-DlssDir <folder with nvngx_dlss.dll>`: NVIDIA DLSS 4 upscales instead
+  of the title's own upscaler.
 - `-Mine`: this PC's own switches on top (thread counts for 16 threads instead
   of 24, wide indirect dispatches, descriptor slots back as soon as a submission
   has run).
