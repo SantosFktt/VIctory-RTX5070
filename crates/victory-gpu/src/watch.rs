@@ -322,6 +322,26 @@ pub(crate) fn ask_range() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_RANGE"))
 }
 
+/// `VICTORY_WIDE_BATCH=1`: skip building/sorting `ask_ahead` ranges and taking
+/// `journal_mut()` in `ask_ahead_done` while `ask_once` stands (`KEPT` atomic),
+/// and batch `wide_each` refreshes in 32-span chunks sharing one `JOURNAL.read()`.
+pub(crate) fn wide_batch() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WIDE_BATCH") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WIDE_BATCH"))
+}
+
+/// Lock-free mirror of `JOURNAL.kept` so `ask_ahead`/`ask_ahead_done` skip
+/// building/sorting 10k-element range lists when `ask_once` already stands.
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_kept() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
 /// guarded, with the range held in [`ASKING`] and not under this lock. Under
@@ -811,6 +831,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         if todo.is_empty() {
             let mut j = journal_mut();
             j.kept = !j.ahead.is_empty();
+            KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
             return;
         }
         let mut hold = todo.clone();
@@ -844,6 +865,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             j.note(page, parts, now);
         }
         j.kept = !ahead.is_empty();
+        KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
         j.ahead = ahead;
         return;
     }
@@ -882,15 +904,20 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         j.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
+    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead = ahead;
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    if wide_batch() && !is_kept() {
+        return;
+    }
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
+        KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
     }
 }

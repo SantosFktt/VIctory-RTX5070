@@ -8008,27 +8008,71 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1;
+        let wb = crate::watch::wide_batch();
+        let ahead = spans.len() > 1 && !(wb && crate::watch::is_kept());
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
+        if wb && many {
+            const CHUNK: usize = 32;
+            let chunks = spans.len().div_ceil(CHUNK);
+            crate::shadow::wide_each(chunks + due.len(), move |i| {
+                let Some(ci) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return;
+                };
+                let start = ci * CHUNK;
+                let end = (start + CHUNK).min(spans.len());
+                let slice = &spans[start..end];
+                let mut known = [false; CHUNK];
+                for (k, (shadow, from, to)) in slice.iter().enumerate() {
+                    let (a, b) = shadow.clip(*from, *to - *from);
+                    if a < b {
+                        known[k] = crate::watch::is_published(a, b);
+                    }
+                }
+                let mut dirty_mask = 0u32;
+                let mut skipped = 0u64;
+                {
+                    let j = crate::watch::journal_read();
+                    for (k, (shadow, from, to)) in slice.iter().enumerate() {
+                        if shadow.nothing_new_in(&j, known[k], *from, *to - *from) {
+                            skipped += 1;
+                        } else {
+                            dirty_mask |= 1u32 << k;
+                        }
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
-        });
+                if skipped != 0 {
+                    FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                }
+                while dirty_mask != 0 {
+                    let k = dirty_mask.trailing_zeros() as usize;
+                    dirty_mask &= dirty_mask - 1;
+                    let (shadow, from, to) = &slice[k];
+                    Self::update(shadow, *from, *to);
+                }
+            });
+        } else {
+            crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+                // The textures first: they are the longer pieces.
+                let Some(i) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return;
+                };
+                let (shadow, from, to) = &spans[i];
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    #[cfg(feature = "diagnostics")]
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Self::update(shadow, *from, *to);
+            });
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -8186,7 +8230,8 @@ impl Batch {
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let wb = crate::watch::wide_batch();
+        let ahead = self.refreshes.len() > 1 && !(wb && crate::watch::is_kept());
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -8209,15 +8254,54 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                if wb && refreshes.len() > FEW {
+                    const CHUNK: usize = 32;
+                    let chunks = refreshes.len().div_ceil(CHUNK);
+                    crate::shadow::wide_each(chunks, move |ci| {
+                        let start = ci * CHUNK;
+                        let end = (start + CHUNK).min(refreshes.len());
+                        let slice = &refreshes[start..end];
+                        let mut known = [false; CHUNK];
+                        for (k, (shadow, from, to)) in slice.iter().enumerate() {
+                            let (a, b) = shadow.clip(*from, *to - *from);
+                            if a < b {
+                                known[k] = crate::watch::is_published(a, b);
+                            }
+                        }
+                        let mut dirty_mask = 0u32;
+                        let mut skipped = 0u64;
+                        {
+                            let j = crate::watch::journal_read();
+                            for (k, (shadow, from, to)) in slice.iter().enumerate() {
+                                if shadow.nothing_new_in(&j, known[k], *from, *to - *from) {
+                                    skipped += 1;
+                                } else {
+                                    dirty_mask |= 1u32 << k;
+                                }
+                            }
+                        }
                         #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
-                });
+                        if skipped != 0 {
+                            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                        }
+                        while dirty_mask != 0 {
+                            let k = dirty_mask.trailing_zeros() as usize;
+                            dirty_mask &= dirty_mask - 1;
+                            let (shadow, from, to) = &slice[k];
+                            Self::update(shadow, *from, *to);
+                        }
+                    });
+                } else {
+                    crate::shadow::wide_each(refreshes.len(), move |i| {
+                        let (shadow, from, to) = &refreshes[i];
+                        if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                            #[cfg(feature = "diagnostics")]
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        Self::update(shadow, *from, *to);
+                    });
+                }
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes

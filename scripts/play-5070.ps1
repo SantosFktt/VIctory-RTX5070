@@ -3,8 +3,9 @@
 #   scripts\play-5070.ps1                     (game_scarlett_master.exe in victory.toml's game_dir)
 #   scripts\play-5070.ps1 -Exe <path of game_scarlett_master.exe>
 # By default the NVIDIA preset (scripts\play-nvidia.ps1, from trustno1-coder/VIctory-NVIDIA,
-# measured on the same card and processor): Series S profile, the world rendered at half
-# its size (540p) and stretched by the title's own upscaler, ray tracing mostly off.
+# measured on the same card and processor): Series S profile, rendered at 720p (the highest
+# stable Series S render scale, +78% pixels over 540p) and upscaled by the title's own upscaler,
+# ray tracing mostly off. Pass -Resolution 540 for the old 540p scale.
 # -SeriesX / -Resolution / -Quality / -RayTracing as in play-nvidia.ps1:
 #   -Resolution 720       a sharper world (Series S outputs 1080p; 1080 there stops at start)
 #   -SeriesX -Resolution 1080
@@ -91,6 +92,9 @@ if ($true) {
     # retire_resources in sync_heaps (A/B 720p: heap_make -0.95 ms, heaps_wait -0.8..-1.0 ms; together 35.6 -> 34.8 ms,
     # median 35.1 -> 34.2 ms = 29.2 fps at 720p; picture verified).
     $tuned.VICTORY_HEAP_SYNC_FAST = '1'
+    # Skip building/sorting ask_ahead ranges while ask_once stands (KEPT atomic) and batch wide_each refreshes
+    # in 32-span chunks sharing one JOURNAL.read() (A/B 720p 4/4 cycles: lists_steps -0.2..-0.47 ms, med 33.4 ms).
+    $tuned.VICTORY_WIDE_BATCH = '1'
     # Windows in card memory the CPU fills through the bus (with MIN_KB=64: 36.9 -> 36.0-36.7 ms, picture right).
     $tuned.VICTORY_WINDOWS_BAR_MB = '2048'
     # Indirect dispatches past 65,535 groups run as asked: the RTX 5070 (driver 621.40) runs every
@@ -125,4 +129,5 @@ if ($Old) {
 $nvidia = @{ Exe = $Exe; SeriesX = $SeriesX; Quality = $Quality; RayTracing = $RayTracing
     NoSmoothMotion = (-not $SmoothMotion); Build = $Build; More = $tuned }
 if ($Resolution) { $nvidia.Resolution = $Resolution }
+elseif (-not $SeriesX) { $nvidia.Resolution = '720' }
 & (Join-Path $PSScriptRoot 'play-nvidia.ps1') @nvidia
