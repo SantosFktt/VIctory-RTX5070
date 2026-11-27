@@ -7987,7 +7987,24 @@ impl Batch {
         if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if crate::watch::watch_fast() && !spans.is_empty() {
+                let mut known = [false; FEW];
+                for (i, (shadow, from, to)) in spans.iter().enumerate() {
+                    let (a, b) = shadow.clip(*from, *to - *from);
+                    if a < b {
+                        known[i] = crate::watch::is_published(a, b);
+                    }
+                }
+                let j = crate::watch::journal_read();
+                let mut idx = 0usize;
+                spans.retain(|(shadow, from, to)| {
+                    let k = known[idx];
+                    idx += 1;
+                    !shadow.nothing_new_in(&j, k, *from, *to - *from)
+                });
+            } else {
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -8145,7 +8162,24 @@ impl Batch {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if crate::watch::watch_fast() && !self.refreshes.is_empty() {
+                let mut known = [false; FEW];
+                for (i, (shadow, from, to)) in self.refreshes.iter().enumerate() {
+                    let (a, b) = shadow.clip(*from, *to - *from);
+                    if a < b {
+                        known[i] = crate::watch::is_published(a, b);
+                    }
+                }
+                let j = crate::watch::journal_read();
+                let mut idx = 0usize;
+                self.refreshes.retain(|(shadow, from, to)| {
+                    let k = known[idx];
+                    idx += 1;
+                    !shadow.nothing_new_in(&j, k, *from, *to - *from)
+                });
+            } else {
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);

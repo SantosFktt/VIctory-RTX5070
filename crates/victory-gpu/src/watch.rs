@@ -59,6 +59,7 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
+        self.flat.note(page, now);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -118,9 +119,99 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+/// Per-4-GiB flat table of each 64 KiB page's last write asking, plus a
+/// 4 MiB (64-page) group max so `nothing_new` skips unchanged ranges in O(1)
+/// instead of walking `Journal::written`'s `BTreeMap`.
+struct FlatPiece {
+    pages: Box<[u64; FlatWritten::IN_PIECE]>,
+    group_max: [u64; FlatWritten::GROUPS],
+}
+
+impl FlatPiece {
+    fn new() -> Self {
+        FlatPiece {
+            pages: vec![0u64; FlatWritten::IN_PIECE].into_boxed_slice().try_into().unwrap(),
+            group_max: [0u64; FlatWritten::GROUPS],
+        }
+    }
+}
+
+struct FlatWritten(BTreeMap<usize, Box<FlatPiece>>);
+
+impl FlatWritten {
+    const IN_PIECE: usize = 1 << 16; // 65,536 pages = 4 GiB
+    const GROUPS: usize = Self::IN_PIECE / 64;
+
+    const fn new() -> Self {
+        FlatWritten(BTreeMap::new())
+    }
+
+    fn note(&mut self, page: usize, now: u64) {
+        let piece = self.0.entry(page / Self::IN_PIECE).or_insert_with(|| Box::new(FlatPiece::new()));
+        let local = page % Self::IN_PIECE;
+        piece.pages[local] = now;
+        let g = &mut piece.group_max[local / 64];
+        if now > *g {
+            *g = now;
+        }
+    }
+
+    /// True iff every page in `first..last` has `write <= taken[page - first].max(ranged)`.
+    fn all_le(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        let min_taken = if ranged != 0 {
+            ranged
+        } else {
+            let mut m = u64::MAX;
+            for &at in taken {
+                if at == 0 {
+                    return false;
+                }
+                if at < m {
+                    m = at;
+                }
+            }
+            if m == u64::MAX {
+                return true;
+            }
+            m
+        };
+        let mut page = first;
+        while page < last {
+            let pid = page / Self::IN_PIECE;
+            let base = pid * Self::IN_PIECE;
+            let end = (base + Self::IN_PIECE).min(last);
+            let Some(piece) = self.0.get(&pid) else {
+                page = end;
+                continue;
+            };
+            let lo = page - base;
+            let hi = end - base;
+            let g_start = lo / 64;
+            let g_end = hi.div_ceil(64);
+            for g in g_start..g_end {
+                if piece.group_max[g] <= min_taken {
+                    continue;
+                }
+                let p_lo = (g * 64).max(lo);
+                let p_hi = ((g + 1) * 64).min(hi);
+                for p in p_lo..p_hi {
+                    let w = piece.pages[p];
+                    if w > min_taken && w > taken[base + p - first].max(ranged) {
+                        return false;
+                    }
+                }
+            }
+            page = end;
+        }
+        true
+    }
+}
+
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Flat mirror of `written` for O(1) `nothing_new` checks.
+    flat: FlatWritten,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -171,6 +262,19 @@ pub(crate) fn submit_trim() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_SUBMIT_TRIM"))
 }
 
+/// `VICTORY_WATCH_FAST=1`: word-level bitmap scans under `GUARDS` lock (avoiding
+/// bit-by-bit `BTreeMap` lookups on 230k holes), zero-alloc single-block `open()`,
+/// and flat paged + 4 MiB group-max `Journal` lookups in `nothing_new` with batched
+/// `JOURNAL.read()` in refresh flushes.
+pub(crate) fn watch_fast() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WATCH_FAST") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WATCH_FAST"))
+}
+
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
 /// guarded, with the range held in [`ASKING`] and not under this lock. Under
@@ -179,6 +283,7 @@ pub(crate) fn submit_trim() -> bool {
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
+    flat: FlatWritten::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -852,6 +957,33 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
     Some(now)
 }
 
+/// Shared read guard over `JOURNAL` for batched `nothing_new_in` checks.
+pub(crate) struct JournalGuard(std::sync::RwLockReadGuard<'static, Journal>);
+
+pub(crate) fn journal_read() -> JournalGuard {
+    JournalGuard(journal())
+}
+
+pub(crate) fn is_published(start: usize, end: usize) -> bool {
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, start / PAGE, end.div_ceil(PAGE), 1);
+    }
+    known
+}
+
+pub(crate) fn nothing_new_in(j: &JournalGuard, known: bool, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if !known && !j.0.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return false;
+    };
+    j.0.flat.all_le(first, last, taken, ranged)
+}
+
 /// Whether nothing of `[start, end)` was written that a copy with the notes
 /// `copied` (the asking after which each page from page `base` on was taken)
 /// and `ranged` (the asking after which a range that holds this one was
@@ -873,6 +1005,9 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    if watch_fast() {
+        return j.flat.all_le(first, last, taken, ranged);
+    }
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
 }
@@ -1428,6 +1563,82 @@ impl Blocks {
     fn len(&self) -> usize {
         self.0.values().flat_map(|piece| piece.iter()).map(|word| word.count_ones() as usize).sum()
     }
+
+    /// True iff every block in `[first, last)` is set (word-level, 1 map lookup per 4 GiB).
+    fn all(&self, first: usize, last: usize) -> bool {
+        let mut block = first;
+        while block < last {
+            let pid = block / Blocks::IN_PIECE;
+            let Some(piece) = self.0.get(&pid) else {
+                return false;
+            };
+            let base = pid * Blocks::IN_PIECE;
+            let end = (base + Blocks::IN_PIECE).min(last);
+            let lo = block - base;
+            let hi = end - base;
+            for w in lo / 64..hi.div_ceil(64) {
+                let mask = in_word(w * 64, lo, hi);
+                if piece[w] & mask != mask {
+                    return false;
+                }
+            }
+            block = end;
+        }
+        true
+    }
+
+    /// Appends every block in `[first, last)` set in `self` and NOT set in `other`.
+    fn diff_into(&self, other: &Blocks, first: usize, last: usize, out: &mut Vec<usize>) {
+        let mut block = first;
+        while block < last {
+            let pid = block / Blocks::IN_PIECE;
+            let base = pid * Blocks::IN_PIECE;
+            let end = (base + Blocks::IN_PIECE).min(last);
+            let Some(a_piece) = self.0.get(&pid) else {
+                block = end;
+                continue;
+            };
+            let b_piece = other.0.get(&pid);
+            let lo = block - base;
+            let hi = end - base;
+            for w in lo / 64..hi.div_ceil(64) {
+                let b_word = b_piece.map_or(0, |p| p[w]);
+                let bits = a_piece[w] & !b_word & in_word(w * 64, lo, hi);
+                if bits != 0 {
+                    let word_base = base + w * 64;
+                    out.extend(BitsOf(bits).map(|bit| word_base + bit));
+                }
+            }
+            block = end;
+        }
+    }
+
+    /// Appends every block in `[first, last)` NOT in `(clean & !BESIDE) | absent`.
+    fn missing_into(clean: &Blocks, absent: &Blocks, first: usize, last: usize, out: &mut Vec<usize>) {
+        let mut block = first;
+        while block < last {
+            let pid = block / Blocks::IN_PIECE;
+            let base = pid * Blocks::IN_PIECE;
+            let end = (base + Blocks::IN_PIECE).min(last);
+            let c_piece = clean.0.get(&pid);
+            let a_piece = absent.0.get(&pid);
+            let beside_piece = BESIDE.piece(base / 64);
+            let lo = block - base;
+            let hi = end - base;
+            for w in lo / 64..hi.div_ceil(64) {
+                let c_word = c_piece.map_or(0, |p| p[w]);
+                let a_word = a_piece.map_or(0, |p| p[w]);
+                let b_word = beside_piece.map_or(0, |p| p[w].load(std::sync::atomic::Ordering::SeqCst));
+                let known = (c_word & !b_word) | a_word;
+                let missing = !known & in_word(w * 64, lo, hi);
+                if missing != 0 {
+                    let word_base = base + w * 64;
+                    out.extend(BitsOf(missing).map(|bit| word_base + bit));
+                }
+            }
+            block = end;
+        }
+    }
 }
 
 /// Of the 64 blocks from `at` on, those in `[from, to)`, a bit each.
@@ -1793,15 +2004,27 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let trim = submit_trim();
+    let fast = watch_fast();
     let rest = rest();
-    let mut g = if trim {
+    let mut g = if trim || fast {
         let mut g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+        let all_clean = if fast {
+            g.clean.all(first, last)
+        } else {
+            g.clean.range(first..last).count() == last - first
+        };
+        if all_clean && !BESIDE.any(first, last) {
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
             return Some(Vec::new());
         }
-        let unsure: Vec<usize> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
+        let unsure: Vec<usize> = if fast {
+            let mut v = Vec::new();
+            g.absent.diff_into(&g.held, first, last, &mut v);
+            v
+        } else {
+            g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
+        };
         if unsure.is_empty() {
             #[cfg(feature = "diagnostics")]
             tally(4, 1);
@@ -1870,9 +2093,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // frame asks about some 10 GB of view memory, 150,000 blocks, nearly all
     // clean.
     let mut written = Vec::new();
-    for word in first / 64..last.div_ceil(64) {
-        let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
-        written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
+    if fast {
+        Blocks::missing_into(&g.clean, &g.absent, first, last, &mut written);
+    } else {
+        for word in first / 64..last.div_ceil(64) {
+            let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
+            written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
+        }
     }
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
@@ -2148,6 +2375,13 @@ fn open(g: &mut Guards, start: usize, end: usize) -> usize {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
         return 0;
+    }
+    if first + 1 == last && watch_fast() && !g.aliased.contains(first) {
+        if !g.protected.contains(first) {
+            return 0;
+        }
+        unguard(g, &[first]);
+        return 1;
     }
     let mut blocks: Vec<usize> = g.protected.range(first..last).collect();
     let here = blocks.len();
@@ -2855,6 +3089,7 @@ mod parts_tests {
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
             written: BTreeMap::new(),
+            flat: FlatWritten::new(),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,

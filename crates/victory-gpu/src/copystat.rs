@@ -408,16 +408,294 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
+/// `VICTORY_ALLOC_CACHE=1`: two-tier thread-local (FLS) + per-class global
+/// batch free-list cache in front of `std::alloc::System` for allocations with
+/// `align <= 16` and `1..=512 KiB`. Avoids Windows Process Heap lock contention
+/// across the 20+ worker threads and makes in-bucket `realloc` an O(1) no-op.
+///
+/// Read once via zero-alloc `GetEnvironmentVariableW` on the first allocation
+/// so every allocation and release agrees on the same class-rounded layout.
+mod alloc_cache {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+    pub(super) const MAX_CACHED: usize = 1 << 19; // 512 KiB
+    const CLASSES: usize = 16; // 16 B .. 512 KiB
+    const LOCAL_CAP: [u16; CLASSES] = [
+        128, 128, 128, 128, 128, 128, // 16 B .. 512 B
+        64, 64, 64, 64,               // 1 KiB .. 8 KiB
+        24, 24, 24,                   // 16 KiB .. 64 KiB
+        8, 8, 8,                      // 128 KiB .. 512 KiB
+    ];
+    const GLOBAL_BATCHES: usize = 32;
+
+    static MODE: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = off, 2 = on
+    static FLS_STATE: AtomicU32 = AtomicU32::new(0); // 0 = uninit, 1 = init, 2 = ready
+    static FLS_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, size: u32) -> u32;
+        fn FlsAlloc(callback: Option<unsafe extern "system" fn(*mut c_void)>) -> u32;
+        fn FlsGetValue(index: u32) -> *mut c_void;
+        fn FlsSetValue(index: u32, data: *const c_void) -> i32;
+    }
+
+    const FLS_OUT_OF_INDEXES: u32 = u32::MAX;
+
+    #[repr(C)]
+    struct LocalCache {
+        heads: [*mut u8; CLASSES],
+        counts: [u16; CLASSES],
+    }
+
+    #[derive(Clone, Copy)]
+    struct Batch {
+        head: *mut u8,
+        count: u16,
+    }
+
+    // SAFETY: cached raw blocks are exclusively owned by the cache and only
+    // touched under the per-class mutex or by the thread that popped them.
+    unsafe impl Send for Batch {}
+
+    struct GlobalBin {
+        batches: [Batch; GLOBAL_BATCHES],
+        len: usize,
+    }
+
+    static GLOBAL_BINS: [Mutex<GlobalBin>; CLASSES] = [const {
+        Mutex::new(GlobalBin {
+            batches: [Batch { head: std::ptr::null_mut(), count: 0 }; GLOBAL_BATCHES],
+            len: 0,
+        })
+    }; CLASSES];
+
+    #[inline]
+    pub(super) fn on() -> bool {
+        let m = MODE.load(Ordering::Relaxed);
+        if m != 0 {
+            return m == 2;
+        }
+        init()
+    }
+
+    #[cold]
+    fn init() -> bool {
+        const NAME: &[u16] = &[
+            b'V' as u16, b'I' as u16, b'C' as u16, b'T' as u16, b'O' as u16, b'R' as u16, b'Y' as u16,
+            b'_' as u16, b'A' as u16, b'L' as u16, b'L' as u16, b'O' as u16, b'C' as u16,
+            b'_' as u16, b'C' as u16, b'A' as u16, b'C' as u16, b'H' as u16, b'E' as u16, 0,
+        ];
+        let mut buf = [0u16; 16];
+        // SAFETY: valid NUL-terminated UTF-16 name and stack output buffer.
+        let n = unsafe { GetEnvironmentVariableW(NAME.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        let enabled = n > 0 && !(n == 1 && buf[0] == b'0' as u16);
+        let val = if enabled { 2 } else { 1 };
+        let chosen = match MODE.compare_exchange(0, val, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => val,
+            Err(existing) => existing,
+        };
+        chosen == 2
+    }
+
+    #[inline]
+    pub(super) fn eligible(size: usize, align: usize) -> bool {
+        align <= 16 && size > 0 && size <= MAX_CACHED
+    }
+
+    #[inline]
+    pub(super) fn class_of(size: usize) -> usize {
+        if size <= 16 {
+            0
+        } else {
+            (usize::BITS - (size - 1).leading_zeros()) as usize - 4
+        }
+    }
+
+    #[inline]
+    pub(super) fn class_layout(c: usize) -> Layout {
+        // SAFETY: 16 << c is a non-zero power of two <= 512 KiB, align 16 is power of two.
+        unsafe { Layout::from_size_align_unchecked(16usize << c, 16) }
+    }
+
+    fn fls_slot() -> u32 {
+        if FLS_STATE.load(Ordering::Acquire) == 2 {
+            return FLS_SLOT.load(Ordering::Relaxed);
+        }
+        loop {
+            match FLS_STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    // SAFETY: valid extern "system" callback.
+                    let slot = unsafe { FlsAlloc(Some(fls_cleanup)) };
+                    FLS_SLOT.store(slot, Ordering::Relaxed);
+                    FLS_STATE.store(2, Ordering::Release);
+                    return slot;
+                }
+                Err(2) => return FLS_SLOT.load(Ordering::Relaxed),
+                Err(_) => std::hint::spin_loop(),
+            }
+        }
+    }
+
+    unsafe extern "system" fn fls_cleanup(raw: *mut c_void) {
+        if raw.is_null() {
+            return;
+        }
+        let cache = raw.cast::<LocalCache>();
+        // SAFETY: exclusively owned by the exiting thread; allocated via System.
+        unsafe {
+            for c in 0..CLASSES {
+                let layout = class_layout(c);
+                let mut cur = (*cache).heads[c];
+                while !cur.is_null() {
+                    let next = cur.cast::<*mut u8>().read();
+                    System.dealloc(cur, layout);
+                    cur = next;
+                }
+            }
+            System.dealloc(raw.cast(), Layout::new::<LocalCache>());
+        }
+    }
+
+    #[inline]
+    fn get_local(create: bool) -> *mut LocalCache {
+        let slot = fls_slot();
+        if slot == FLS_OUT_OF_INDEXES {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: valid FLS index.
+        let p = unsafe { FlsGetValue(slot) }.cast::<LocalCache>();
+        if !p.is_null() || !create {
+            return p;
+        }
+        // SAFETY: allocate zeroed LocalCache directly from System (no recursion).
+        let fresh = unsafe { System.alloc_zeroed(Layout::new::<LocalCache>()) }.cast::<LocalCache>();
+        if fresh.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: valid FLS index and pointer.
+        if unsafe { FlsSetValue(slot, fresh.cast()) } == 0 {
+            unsafe { System.dealloc(fresh.cast(), Layout::new::<LocalCache>()) };
+            return std::ptr::null_mut();
+        }
+        fresh
+    }
+
+    #[inline]
+    pub(super) unsafe fn alloc_class(c: usize, zeroed: bool, req_size: usize) -> *mut u8 {
+        let local = get_local(true);
+        if !local.is_null() {
+            // SAFETY: thread-local pointer, no aliasing.
+            let cache = unsafe { &mut *local };
+            let head = cache.heads[c];
+            if !head.is_null() {
+                // SAFETY: free block holds next pointer at offset 0.
+                cache.heads[c] = unsafe { head.cast::<*mut u8>().read() };
+                cache.counts[c] -= 1;
+                if zeroed {
+                    // SAFETY: req_size <= class_size.
+                    unsafe { std::ptr::write_bytes(head, 0, req_size) };
+                }
+                return head;
+            }
+            if let Ok(mut bin) = GLOBAL_BINS[c].try_lock()
+                && bin.len > 0
+            {
+                bin.len -= 1;
+                let batch = bin.batches[bin.len];
+                drop(bin);
+                // SAFETY: batch.head is a non-null linked list of `batch.count` blocks.
+                let next = unsafe { batch.head.cast::<*mut u8>().read() };
+                cache.heads[c] = next;
+                cache.counts[c] = batch.count - 1;
+                if zeroed {
+                    unsafe { std::ptr::write_bytes(batch.head, 0, req_size) };
+                }
+                return batch.head;
+            }
+        }
+        let layout = class_layout(c);
+        if zeroed {
+            unsafe { System.alloc_zeroed(layout) }
+        } else {
+            unsafe { System.alloc(layout) }
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn dealloc_class(ptr: *mut u8, c: usize) {
+        let local = get_local(false);
+        if !local.is_null() {
+            // SAFETY: thread-local pointer, no aliasing.
+            let cache = unsafe { &mut *local };
+            // SAFETY: freed block is >= 16 bytes and 16-byte aligned.
+            unsafe { ptr.cast::<*mut u8>().write(cache.heads[c]) };
+            cache.heads[c] = ptr;
+            cache.counts[c] += 1;
+            if cache.counts[c] >= LOCAL_CAP[c] {
+                unsafe { flush_half(cache, c) };
+            }
+            return;
+        }
+        unsafe { System.dealloc(ptr, class_layout(c)) };
+    }
+
+    #[cold]
+    unsafe fn flush_half(cache: &mut LocalCache, c: usize) {
+        let half = LOCAL_CAP[c] / 2;
+        let split_head = cache.heads[c];
+        let mut cur = split_head;
+        for _ in 1..half {
+            // SAFETY: cache.counts[c] >= LOCAL_CAP[c] >= 2 * half.
+            cur = unsafe { cur.cast::<*mut u8>().read() };
+        }
+        let rest = unsafe { cur.cast::<*mut u8>().read() };
+        unsafe { cur.cast::<*mut u8>().write(std::ptr::null_mut()) };
+        cache.heads[c] = rest;
+        cache.counts[c] -= half;
+
+        let pushed = if let Ok(mut bin) = GLOBAL_BINS[c].try_lock()
+            && bin.len < GLOBAL_BATCHES
+        {
+            let idx = bin.len;
+            bin.batches[idx] = Batch { head: split_head, count: half };
+            bin.len = idx + 1;
+            true
+        } else {
+            false
+        };
+        if !pushed {
+            let layout = class_layout(c);
+            let mut p = split_head;
+            while !p.is_null() {
+                let next = unsafe { p.cast::<*mut u8>().read() };
+                unsafe { System.dealloc(p, layout) };
+                p = next;
+            }
+        }
+    }
+}
+
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
 struct Counting;
 
-// SAFETY: every call goes to the system's allocator unchanged; only
-// counters are kept beside it.
+// SAFETY: every call goes to the system's allocator unchanged (or, with
+// `VICTORY_ALLOC_CACHE=1`, through `alloc_cache` which backs each cached size
+// class with matching `System` allocations of exact class layout).
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        let at = if alloc_cache::on() && alloc_cache::eligible(layout.size(), layout.align()) {
+            let c = alloc_cache::class_of(layout.size());
+            // SAFETY: layout is eligible for class `c`.
+            unsafe { alloc_cache::alloc_class(c, false, layout.size()) }
+        } else {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { std::alloc::System.alloc(layout) }
+        };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -426,8 +704,14 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let at = if alloc_cache::on() && alloc_cache::eligible(layout.size(), layout.align()) {
+            let c = alloc_cache::class_of(layout.size());
+            // SAFETY: layout is eligible for class `c`.
+            unsafe { alloc_cache::alloc_class(c, true, layout.size()) }
+        } else {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -438,11 +722,63 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
         own(layout.size(), false);
         big(at, layout.size(), false);
-        // SAFETY: the caller's contract, passed on.
-        unsafe { std::alloc::System.dealloc(at, layout) };
+        if alloc_cache::on() && alloc_cache::eligible(layout.size(), layout.align()) {
+            let c = alloc_cache::class_of(layout.size());
+            // SAFETY: `at` was allocated via `alloc_class(c, ..)`.
+            unsafe { alloc_cache::dealloc_class(at, c) };
+        } else {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { std::alloc::System.dealloc(at, layout) };
+        }
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        if alloc_cache::on() {
+            let old_ok = alloc_cache::eligible(layout.size(), layout.align());
+            let new_ok = alloc_cache::eligible(size, layout.align());
+            if old_ok && new_ok {
+                let old_c = alloc_cache::class_of(layout.size());
+                let new_c = alloc_cache::class_of(size);
+                if old_c == new_c {
+                    own(layout.size(), false);
+                    own(size, true);
+                    return at;
+                }
+                // SAFETY: `new_c` is valid; copy min(old, new) and return old block to `old_c`.
+                let moved = unsafe { alloc_cache::alloc_class(new_c, false, size) };
+                if !moved.is_null() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(at, moved, layout.size().min(size));
+                        alloc_cache::dealloc_class(at, old_c);
+                    }
+                    own(layout.size(), false);
+                    own(size, true);
+                }
+                return moved;
+            } else if old_ok || new_ok {
+                let Ok(new_layout) = std::alloc::Layout::from_size_align(size, layout.align()) else {
+                    return std::ptr::null_mut();
+                };
+                let moved = if new_ok {
+                    unsafe { alloc_cache::alloc_class(alloc_cache::class_of(size), false, size) }
+                } else {
+                    unsafe { std::alloc::System.alloc(new_layout) }
+                };
+                if !moved.is_null() {
+                    unsafe { std::ptr::copy_nonoverlapping(at, moved, layout.size().min(size)) };
+                    if old_ok {
+                        unsafe { alloc_cache::dealloc_class(at, alloc_cache::class_of(layout.size())) };
+                    } else {
+                        unsafe { std::alloc::System.dealloc(at, layout) };
+                    }
+                    own(layout.size(), false);
+                    own(size, true);
+                    big(at, layout.size(), false);
+                    big(moved, size, true);
+                }
+                return moved;
+            }
+        }
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
         if !moved.is_null() {

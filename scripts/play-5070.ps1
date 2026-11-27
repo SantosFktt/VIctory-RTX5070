@@ -78,6 +78,12 @@ if ($true) {
     $tuned.VICTORY_SEND_FAST = '1'
     # Keep GUARDS lock in guard() when no holes need VirtualQuery, avoid publish Vec alloc, pre-size detach/take_along.
     $tuned.VICTORY_SUBMIT_TRIM = '1'
+    # Word-level bitmap scans under GUARDS, zero-alloc single-block open(), flat 4 MiB group-max Journal for
+    # nothing_new + batched JOURNAL.read() in flushes (A/B 720p: refreshes -0.6..-1.1 ms, frame -0.5..-0.6 ms).
+    $tuned.VICTORY_WATCH_FAST = '1'
+    # Thread-local (FLS) + per-class batch free-list cache for alloc/realloc <= 512 KiB in diagnostics Counting
+    # allocator (720p prison ~4.4k draws: 37.8 -> 35.4 ms avg / 28.3 fps, peaks 29 fps; picture verified).
+    $tuned.VICTORY_ALLOC_CACHE = '1'
     # Windows in card memory the CPU fills through the bus (with MIN_KB=64: 36.9 -> 36.0-36.7 ms, picture right).
     $tuned.VICTORY_WINDOWS_BAR_MB = '2048'
     # Indirect dispatches past 65,535 groups run as asked: the RTX 5070 (driver 621.40) runs every
