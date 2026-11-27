@@ -65,7 +65,8 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
         return;
     };
     let start = Instant::now();
-    let all: Vec<_> = list.split(';').filter_map(asked).collect();
+    // (`|` too: the launcher's `-Env` takes `;` between its own switches)
+    let all: Vec<_> = list.split([';', '|']).filter_map(asked).collect();
     std::thread::spawn(move || {
         for one in all {
             profile(one, start, phase);

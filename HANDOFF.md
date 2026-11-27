@@ -45,6 +45,30 @@
   Os ~330–470 draws/frame "dropped without a host pipeline (0 being made)" já existiam
   (29 "pipeline creation method that is not implemented"), não são regressão.
   1ª execução retraduz o cache (chave nova): ~2 min de carga com draws descartados.
+- **FPS em ação (usuário: "em ação fica mt fraco"):** 16–22 fps em 4,5–6,3k draws; limitado por
+  CPU: a `victory-submit` trabalha 40,7 ms/frame (refreshes 14,6 ms de 9.292/frame, 7.770 sem
+  nada a copiar; lock `guards`: 586 esperas, 65,8 ms somados em todas as threads). Memória chega
+  a 33–35 GB privados / 0,4–3 GB livres, mas sem correlação clara com as quedas de fps.
+  `VICTORY_PROFILE` agora aceita `|` entre janelas (o `-Env` usa `;`); script de perfil com
+  janelas de 30 s a cada 60 s abre o jogo pelo Terminal do app.
+- **Crashes em `ntdll.dll+0x20191` / `+0x1ff2a` = o PERFILADOR (`VICTORY_PROFILE`), não o jogo:**
+  `run-20261127-134713` e `-135200` caíram em ~4 min, ambos dentro de uma janela de perfil. Pilha
+  do thread que caiu (varredura do minidump + PDB): `profile_on_schedule` → `stacks::frames_of` →
+  `crash::unwind_into` → kernel32/ntdll (desenrolar a pilha de outra thread em movimento). O crash
+  de 27/11 01:15 (mesmo endereço) também foi em sessão de perfil. Sem perfil, ~1 h sem crash.
+  Perfil é arriscado: usar janelas curtas e poucas. Minidumps em
+  `C:\gta6\victory-data\7952987A\temp\*.dmp`.
+- **Perfil em ação (`logs\prof\p180.txt`, 10–25 fps, 3,8–5,5k draws), thread `victory-submit`:**
+  `Host::submit` 70% (inclusivo); `shadow::wide` 23% (8% só esperando os ajudantes),
+  `card_before` 10%, `take_steps` 7%, `Batch::update` 7%, `kernel_written` 6,5%,
+  `Staging::refresh` 6,3%, `land::Pool::each` 5,9%, `stale_under_flights`/`merge_under_writes`
+  5,2%, `HostList::reset` 4,3%, `settle` 4,2%; 18% ociosa em `Lane::serve`. Sem ponto quente
+  único (mesma conclusão de 26/11): 30 fps em ação pede mudança de arquitetura ou menos draws.
+- **Series S + DLSS 4 Quality (`play-5070.ps1 -Dlss quality -Build diag-zen5`, 720p→1080p,
+  `run-20261127-135822.log`) × Series X + DLSS Quality (`run-20261127-123500.log`), por faixa de
+  draws:** 3–4k 29,5 × 25,5 fps; 4–5k 27,4 × 22,5; 5–6k 26,1 × 19,9; 6k+ 20,6 × 15,0. Preparo da
+  CPU 21–28 ms × 26–43 ms. Mesmo número de draws, CPU bem mais leve por draw no Series S.
+  0 crash, 0 recusa. Usuário jogou 5 min em ação.
 
 ## DLSS 4 Super Resolution + anti-stutter de shaders (2026-11-27)
 
