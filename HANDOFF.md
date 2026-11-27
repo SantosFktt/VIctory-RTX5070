@@ -97,6 +97,23 @@ Usuário aprovou a ordem ("Sim, começa").
   Ideia restante p/ shapes: se precisar limite de verdade, o `d13` (desc[15], campo do console)
   também varia (263–1.656 valores) — não investigado.
 
+### Passo 3 em andamento: refreshes na `victory-submit`
+- Na cutscene do barco (`run-20261127-153217`, ~3,6k draws): refreshes 5–6 ms/frame em ~37 flushes de
+  ~7k spans, ~83 % "known to copy nothing"; mas copies reais ~45 MB/frame. O caminho
+  (`host.rs refresh_front`) já checa `nothing_new_in` antes de copiar (`WATCH_FAST`/`WIDE_BATCH`).
+- Antes de mudar: sonda `VICTORY_REFRESH_SPLIT=1` (diag, nova linha "refreshes split per frame"):
+  ms juntando spans (antes do flush), soma das threads checando "algo novo", soma das threads copiando
+  (`Self::update`). Se a cópia real domina, o "epoch" do plano ganha pouco e o alvo vira os MB copiados.
+- **Medido (`run-20261127-154457.log`, barco ~3–3,8k draws, 31 fps):** por frame, juntar spans
+  0,57–0,62 ms; **checar "algo novo" 1,23–1,36 ms (soma das threads)**; **copiar de fato 11,3–15,6 ms
+  (soma das threads)** em ~1,1k refreshes reais (~12 µs cada). `copies per frame`: 15.981 refreshes,
+  40 MB copiados de verdade, 336 watches 6,7 ms, 1.240 page faults, moves 4,8 ms.
+- **Conclusão:** a ideia do plano (epoch O(1) para os no-op) ganharia no máximo ~0,3 ms de parede —
+  **descartada**. O custo está dentro de `Shadow::update` → `update_free` (`watch::writes_into` = write
+  watch/`kernel_written`, `copy_stale`, `refresh_check`, locks `copied`/`pending`). Para atacar precisa
+  de perfil (`VICTORY_PROFILE` em janela curta; risco de crash do perfilador) ou de mais sondas dentro
+  do `update_free`. Sonda `VICTORY_REFRESH_SPLIT` fica no código (diag, desligada).
+
 ## Repositório público na conta SantosFktt (2026-11-27)
 
 - O projeto passou a ser publicado só em **github.com/SantosFktt/VIctory-RTX5070** (fork de

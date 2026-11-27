@@ -7596,6 +7596,18 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, in nanoseconds (`VICTORY_REFRESH_SPLIT=1`):
+/// gathering a flush's spans (before its refreshes start), the threads'
+/// sum looking whether a span has anything new, and their sum refreshing.
+#[cfg(feature = "diagnostics")]
+static REFRESH_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+fn refresh_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_SPLIT").is_some_and(|v| v == "1"))
+}
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -7658,6 +7670,13 @@ fn split_line(frames: f64) {
         e[0],
         e[1] / 1e3,
     );
+    if refresh_split() {
+        let r: Vec<f64> = REFRESH_NS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+        tracing::info!(
+            "refreshes split per frame (VICTORY_REFRESH_SPLIT): {:.2} ms gathering spans, {:.2} ms (threads' sum) looking for              anything new, {:.2} ms (threads' sum) refreshing",
+            r[0], r[1], r[2]
+        );
+    }
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
@@ -8045,6 +8064,10 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
+        #[cfg(feature = "diagnostics")]
+        if refresh_split() {
+            REFRESH_NS[2].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
@@ -8069,6 +8092,8 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        #[cfg(feature = "diagnostics")]
+        let gathering = std::time::Instant::now();
         let cap = if crate::watch::pool_scratch() {
             runs.iter().map(|l| l.deferred().copies.len()).sum()
         } else {
@@ -8119,6 +8144,10 @@ impl Batch {
             FLUSHES[0].fetch_add(1, Ordering::Relaxed);
             FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        if refresh_split() {
+            REFRESH_NS[0].fetch_add(gathering.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
@@ -8128,6 +8157,8 @@ impl Batch {
         let mut spans = spans;
         let many = spans.len() > FEW;
         if !many {
+            #[cfg(feature = "diagnostics")]
+            let looking = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
             if crate::watch::watch_fast() && !spans.is_empty() {
@@ -8150,6 +8181,10 @@ impl Batch {
             }
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if refresh_split() {
+                REFRESH_NS[1].fetch_add(looking.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
         let wb = crate::watch::wide_batch();
         let ahead = spans.len() > 1 && !(wb && crate::watch::is_kept());
@@ -8170,6 +8205,8 @@ impl Batch {
                 let start = ci * CHUNK;
                 let end = (start + CHUNK).min(spans.len());
                 let slice = &spans[start..end];
+                #[cfg(feature = "diagnostics")]
+                let looking = std::time::Instant::now();
                 let mut known = [false; CHUNK];
                 for (k, (shadow, from, to)) in slice.iter().enumerate() {
                     let (a, b) = shadow.clip(*from, *to - *from);
@@ -8192,6 +8229,10 @@ impl Batch {
                 #[cfg(feature = "diagnostics")]
                 if skipped != 0 {
                     FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                }
+                #[cfg(feature = "diagnostics")]
+                if refresh_split() {
+                    REFRESH_NS[1].fetch_add(looking.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
                 while dirty_mask != 0 {
                     let k = dirty_mask.trailing_zeros() as usize;
