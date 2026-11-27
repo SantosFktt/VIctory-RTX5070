@@ -1,14 +1,14 @@
 # Runs the title once per setting, in the prison, without focus (VICTORY_KEYS), and prints the
 # mean of the last frame-rate lines of each run. Diagnostics build.
 #   scripts\bench-5070.ps1 -Sets 'VICTORY_X=1', 'VICTORY_Y=2;VICTORY_Z=3' [-Seconds 400]
-param([string[]]$Sets = @(''), [int]$Seconds = 400)
+param([string[]]$Sets = @(''), [int]$Seconds = 400, [string]$Build = 'diag')
 $root = Split-Path $PSScriptRoot
 foreach ($set in $Sets) {
     Stop-Process -Name victory, victory_sm -Force -ErrorAction SilentlyContinue
     Start-Sleep 3
     $envs = 'VICTORY_KEYS=60:Enter,75:Enter,90:Enter,105:Enter'
     if ($set) { $envs = "$envs;$set" }
-    $args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'play-5070.ps1'), '-Build', 'diag', '-Env', $envs)
+    $args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'play-5070.ps1'), '-Build', $Build, '-Env', $envs)
     Start-Process powershell -ArgumentList $args -WindowStyle Minimized
     Start-Sleep $Seconds
     $log = Get-ChildItem (Join-Path $root 'logs\run-*.log') | Sort-Object LastWriteTime | Select-Object -Last 1
