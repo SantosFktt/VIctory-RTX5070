@@ -297,6 +297,20 @@ fn heap_sync_fine() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SYNC_FINE"))
 }
 
+/// `VICTORY_HEAP_SYNC_FAST=1`: skip `textures.lock()` and `placed.lock()` in
+/// `HostHeap::note_buffer`/`queue_texture`/`tabled_in` via lock-free slot
+/// bitsets when the slot is absent, and batch `retire_resources` per chunk in
+/// `sync_heaps`.
+#[cfg(windows)]
+pub(crate) fn heap_sync_fast() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HEAP_SYNC_FAST") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SYNC_FAST"))
+}
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
@@ -336,16 +350,23 @@ pub(crate) fn sync_heaps() {
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let fine = heap_sync_fine();
+        let fast = heap_sync_fast();
         let at_a_time = if fine { 32 } else { SYNC_AT_A_TIME };
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(at_a_time), &|n| {
+            let mut retired = Vec::new();
             for &index in before.chunks(at_a_time).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
+                } else if fast {
+                    host.mirror_batched(index, start + u64::from(index) * step, false, &mut retired);
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
+            }
+            if !retired.is_empty() {
+                crate::host::retire_resources(retired);
             }
         });
         let of_tables = of_tables.into_inner();
@@ -478,8 +499,16 @@ pub(crate) fn sync_heaps() {
         spent[1] += since(began);
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(at_a_time), &|n| {
+            let mut retired = Vec::new();
             for &index in make.chunks(at_a_time).nth(n).unwrap_or_default() {
-                host.mirror(index, start + u64::from(index) * step, false);
+                if fast {
+                    host.mirror_batched(index, start + u64::from(index) * step, false, &mut retired);
+                } else {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
+            }
+            if !retired.is_empty() {
+                crate::host::retire_resources(retired);
             }
         });
         spent[2] += since(began);

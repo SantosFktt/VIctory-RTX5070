@@ -84,6 +84,13 @@ if ($true) {
     # Thread-local (FLS) + per-class batch free-list cache for alloc/realloc <= 512 KiB in diagnostics Counting
     # allocator (720p prison ~4.4k draws: 37.8 -> 35.4 ms avg / 28.3 fps, peaks 29 fps; picture verified).
     $tuned.VICTORY_ALLOC_CACHE = '1'
+    # Hold only the actual write-watched page runs in ASKING during ask_ahead/ask_rest so victory-heap-sync runs
+    # in parallel, and fill writes_into/writes/asked from Journal::flat (A/B 720p: ranges_held -0.3 ms, heap_ask -0.3 ms).
+    $tuned.VICTORY_ASK_RANGE = '1'
+    # Lock-free in_textures/in_placed slot bitsets skipping mutexes for non-texture/non-placed slots + batched
+    # retire_resources in sync_heaps (A/B 720p: heap_make -0.95 ms, heaps_wait -0.8..-1.0 ms; together 35.6 -> 34.8 ms,
+    # median 35.1 -> 34.2 ms = 29.2 fps at 720p; picture verified).
+    $tuned.VICTORY_HEAP_SYNC_FAST = '1'
     # Windows in card memory the CPU fills through the bus (with MIN_KB=64: 36.9 -> 36.0-36.7 ms, picture right).
     $tuned.VICTORY_WINDOWS_BAR_MB = '2048'
     # Indirect dispatches past 65,535 groups run as asked: the RTX 5070 (driver 621.40) runs every

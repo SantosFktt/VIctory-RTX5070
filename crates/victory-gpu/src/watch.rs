@@ -205,6 +205,40 @@ impl FlatWritten {
         }
         true
     }
+
+    /// Fills `out` with `(page, write)` in ascending page order for all written
+    /// pages in `first..last`, skipping empty 4 MiB groups in O(1).
+    fn fill_range(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
+        out.clear();
+        let mut page = first;
+        while page < last {
+            let pid = page / Self::IN_PIECE;
+            let base = pid * Self::IN_PIECE;
+            let end = (base + Self::IN_PIECE).min(last);
+            let Some(piece) = self.0.get(&pid) else {
+                page = end;
+                continue;
+            };
+            let lo = page - base;
+            let hi = end - base;
+            let g_start = lo / 64;
+            let g_end = hi.div_ceil(64);
+            for g in g_start..g_end {
+                if piece.group_max[g] == 0 {
+                    continue;
+                }
+                let p_lo = (g * 64).max(lo);
+                let p_hi = ((g + 1) * 64).min(hi);
+                for p in p_lo..p_hi {
+                    let w = piece.pages[p];
+                    if w != 0 {
+                        out.push((base + p, w));
+                    }
+                }
+            }
+            page = end;
+        }
+    }
 }
 
 struct Journal {
@@ -275,6 +309,19 @@ pub(crate) fn watch_fast() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_WATCH_FAST"))
 }
 
+/// `VICTORY_ASK_RANGE=1`: hold only the actual write-watched page runs in
+/// `ASKING` during `ask_ahead`/`ask_rest` (instead of `0..usize::MAX`), so
+/// `victory-heap-sync` (view memory) and `victory-submit`'s `ask_once` run in
+/// parallel; also fill `writes_into`/`writes`/`asked` from `Journal::flat`.
+pub(crate) fn ask_range() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_RANGE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_RANGE"))
+}
+
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
 /// guarded, with the range held in [`ASKING`] and not under this lock. Under
@@ -341,8 +388,11 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 /// Taken before the journal's lock, never under it.
 static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
 
-/// Pages `[first, last)` held in [`ASKING`] until dropped.
-struct Asking(usize, usize);
+/// Pages held in [`ASKING`] until dropped.
+enum Asking {
+    One(usize, usize),
+    Many(Vec<(usize, usize)>),
+}
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
@@ -357,7 +407,30 @@ impl Asking {
             });
         }
         held.push((first, last));
-        Asking(first, last)
+        Asking::One(first, last)
+    }
+
+    /// Holds all disjoint ranges in `runs` atomically (never deadlocks) so
+    /// unrelated ranges such as descriptor heaps can run concurrently.
+    fn hold_many(runs: Vec<(usize, usize)>) -> Asking {
+        if runs.is_empty() {
+            return Asking::Many(runs);
+        }
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        let collides = |held: &[(usize, usize)]| {
+            held.iter().any(|&(a, b)| runs.iter().any(|&(f, l)| a < l && f < b))
+        };
+        if collides(&held) {
+            held = waited(0, || {
+                let mut held = held;
+                while collides(&held) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&runs);
+        Asking::Many(runs)
     }
 
     /// Everything: an asking for a whole submission.
@@ -369,8 +442,22 @@ impl Asking {
 impl Drop for Asking {
     fn drop(&mut self) {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
-            held.swap_remove(i);
+        match self {
+            Asking::One(first, last) => {
+                if let Some(i) = held.iter().position(|&r| r == (*first, *last)) {
+                    held.swap_remove(i);
+                }
+            }
+            Asking::Many(runs) => {
+                if runs.is_empty() {
+                    return;
+                }
+                for &r in runs.iter() {
+                    if let Some(i) = held.iter().position(|&x| x == r) {
+                        held.swap_remove(i);
+                    }
+                }
+            }
         }
         drop(held);
         ASKING.1.notify_all();
@@ -469,22 +556,52 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if journal().kept {
         return;
     }
-    let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
+    if ask_range() {
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < pieces.len() {
+            let first = pieces[i].0;
+            let mut last = pieces[i].1;
+            let mut k = i + 1;
+            while k < pieces.len()
+                && pieces[k].0 <= last + AHEAD_GAP
+                && last.max(pieces[k].1) - first <= AHEAD_MAX
+            {
+                last = last.max(pieces[k].1);
+                k += 1;
+            }
+            if k - i >= 2 {
+                groups.push((i, k));
+                spans.push((first, last));
+            }
+            i = k;
         }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
-        i = k;
+        if groups.is_empty() {
+            return;
+        }
+        let _held = Asking::hold_many(spans);
+        for (i, k) in groups {
+            ask_run(&pieces[i..k], &mut asked, &mut written);
+        }
+    } else {
+        let _all = Asking::hold_all();
+        let mut i = 0;
+        while i < pieces.len() {
+            let first = pieces[i].0;
+            let mut last = pieces[i].1;
+            let mut k = i + 1;
+            while k < pieces.len()
+                && pieces[k].0 <= last + AHEAD_GAP
+                && last.max(pieces[k].1) - first <= AHEAD_MAX
+            {
+                last = last.max(pieces[k].1);
+                k += 1;
+            }
+            ask_run(&pieces[i..k], &mut asked, &mut written);
+            i = k;
+        }
     }
     note_hot(&written);
     let mut j = journal_mut();
@@ -679,6 +796,57 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)]) {
+    if ask_range() {
+        let existing = journal().ahead.clone();
+        let mut todo: Vec<(usize, usize)> = Vec::new();
+        for &(start, end) in ranges {
+            if start >= end || published(start, end) {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if !existing.iter().any(|&(a, b)| a <= first && last <= b) {
+                todo.push((first, last));
+            }
+        }
+        if todo.is_empty() {
+            let mut j = journal_mut();
+            j.kept = !j.ahead.is_empty();
+            return;
+        }
+        let mut hold = todo.clone();
+        hold.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(hold.len());
+        for (f, l) in hold {
+            match merged.last_mut() {
+                Some(last) if f <= last.1 => last.1 = last.1.max(l),
+                _ => merged.push((f, l)),
+            }
+        }
+        let _held = Asking::hold_many(merged);
+        let mut ahead = {
+            let mut j = journal_mut();
+            std::mem::take(&mut j.ahead)
+        };
+        let mut written = Vec::new();
+        for (first, last) in todo {
+            if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+                && let Some(pages) = kernel_written(first, last)
+            {
+                written.extend(pages);
+                ahead.push((first, last));
+            }
+        }
+        note_hot(&written);
+        let mut j = journal_mut();
+        let now = next_asking();
+        j.ahead_asked = now;
+        for (page, parts) in written {
+            j.note(page, parts, now);
+        }
+        j.kept = !ahead.is_empty();
+        j.ahead = ahead;
+        return;
+    }
     let _all = Asking::hold_all();
     let mut ahead = {
         let mut j = journal_mut();
@@ -787,10 +955,15 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| {
+        let mut out = Vec::new();
+        if ask_range() {
+            j.flat.fill_range(first, last, &mut out);
+        } else {
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        }
+        (j.ahead_asked, out)
+    })
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -800,7 +973,16 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let flat = ask_range();
+    let of = |j: &Journal| -> Vec<(usize, u64)> {
+        if flat {
+            let mut out = Vec::new();
+            j.flat.fill_range(first, last, &mut out);
+            out
+        } else {
+            j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
+        }
+    };
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
@@ -878,9 +1060,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// Same as [`writes`], reusing `out` instead of allocating a fresh `Vec`.
 pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec<(usize, u64)>) -> Option<u64> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let flat = ask_range();
     let fill = |j: &Journal, out: &mut Vec<(usize, u64)>| {
-        out.clear();
-        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        if flat {
+            j.flat.fill_range(first, last, out);
+        } else {
+            out.clear();
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+        }
     };
     {
         let j = journal();
