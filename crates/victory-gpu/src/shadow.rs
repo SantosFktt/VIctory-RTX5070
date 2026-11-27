@@ -559,28 +559,48 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
 #[derive(Default)]
-struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>);
+struct SentRuns(Vec<(u64, Arc<Vec<(usize, usize)>>)>);
 
 impl SentRuns {
     #[cfg(test)]
     fn note(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
-        self.note_joined(number, joined(ranges));
+        self.note_joined(number, Arc::new(joined(ranges)));
     }
 
     /// `ranges` are in order and joined.
-    fn note_joined(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
+    fn note_joined(&mut self, number: u64, ranges: Arc<Vec<(usize, usize)>>) {
         if ranges.is_empty() {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => {
+                let mut combined = Vec::with_capacity(all.len() + ranges.len());
+                combined.extend_from_slice(all);
+                combined.extend_from_slice(&ranges);
+                *all = Arc::new(joined_in_place(combined));
+            }
             None => self.0.push((number, ranges)),
         }
     }
 
     /// Sends up to `number` are of no use any more.
     fn forget(&mut self, number: u64) {
-        self.0.retain(|s| s.0 > number);
+        let recycle = crate::watch::pool_scratch() && crate::watch::send_fast();
+        if !recycle {
+            self.0.retain(|s| s.0 > number);
+            return;
+        }
+        let mut i = 0;
+        while i < self.0.len() {
+            if self.0[i].0 <= number {
+                let (_, arc) = self.0.remove(i);
+                if let Ok(v) = Arc::try_unwrap(arc) {
+                    recycle_dirty(v);
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Adds to `out` what sends after `number` took of `[from, to)`.
@@ -612,7 +632,7 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Arc<Vec<(usize, usize)>>)> {
     let mut out = Vec::new();
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
     if touched_list() {
@@ -702,8 +722,14 @@ pub(crate) fn recycle_dirty(mut v: Vec<(usize, usize)>) {
 }
 
 /// [`card_dirty`] of one copy.
-fn take_card_dirty(shadow: &Arc<Shadow>, sent_as: u64, fetched: u64, out: &mut Vec<(Arc<Shadow>, Vec<(usize, usize)>)>) {
+fn take_card_dirty(
+    shadow: &Arc<Shadow>,
+    sent_as: u64,
+    fetched: u64,
+    out: &mut Vec<(Arc<Shadow>, Arc<Vec<(usize, usize)>>)>,
+) {
     let pooled = crate::watch::pool_scratch();
+    let fast_send = crate::watch::send_fast();
     {
         let ranges = shadow
             .card
@@ -719,16 +745,21 @@ fn take_card_dirty(shadow: &Arc<Shadow>, sent_as: u64, fetched: u64, out: &mut V
                     // went in one by one, the list grown from nothing each time.)
                     std::mem::replace(&mut *dirty, Vec::with_capacity(room))
                 };
-                let ranges = if pooled { joined_in_place(raw) } else { joined(raw) };
+                let ranges = Arc::new(if pooled { joined_in_place(raw) } else { joined(raw) });
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
+                    if fast_send {
+                        sent.note_joined(sent_as, Arc::clone(&ranges));
+                    } else {
+                        sent.note_joined(sent_as, Arc::new((*ranges).clone()));
+                    }
                 }
                 ranges
-            })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
+            });
+        if let Some(ranges) = ranges
+            && !ranges.is_empty()
+        {
             out.push((shadow.clone(), ranges));
         }
     }
@@ -828,7 +859,14 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::watch::submit_trim() {
+        let mut out = Vec::with_capacity(carded.len());
+        out.extend(carded.iter().filter_map(std::sync::Weak::upgrade));
+        out
+    } else {
+        carded.iter().filter_map(std::sync::Weak::upgrade).collect()
+    }
 }
 
 /// Ranges in order, those that overlap or touch as one.

@@ -73,6 +73,11 @@ if ($true) {
     # Skip unused Does::Refresh without Step::Copy, fast-reject cut_for, batch constant_slots + retirements
     # (A/B: frame -1.0..-1.3 ms; together with HEAP_SYNC_FINE: 36.4 -> 34.6 ms / median 33.9 ms, 29-30 fps).
     $tuned.VICTORY_CARD_STEPS_FAST = '1'
+    # Share Arc<Vec> between card_dirty and SentRuns + unified single-pass 6-thread send::take
+    # (A/B 720p: card 6.3 -> 5.7 ms every phase, -0.6 ms; picture verified).
+    $tuned.VICTORY_SEND_FAST = '1'
+    # Keep GUARDS lock in guard() when no holes need VirtualQuery, avoid publish Vec alloc, pre-size detach/take_along.
+    $tuned.VICTORY_SUBMIT_TRIM = '1'
     # Windows in card memory the CPU fills through the bus (with MIN_KB=64: 36.9 -> 36.0-36.7 ms, picture right).
     $tuned.VICTORY_WINDOWS_BAR_MB = '2048'
     # Indirect dispatches past 65,535 groups run as asked: the RTX 5070 (driver 621.40) runs every

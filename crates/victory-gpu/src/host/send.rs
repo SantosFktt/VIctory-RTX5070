@@ -190,12 +190,109 @@ pub(super) struct Own {
 const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    if crate::watch::send_fast() {
+        // Single pass over dirty ranges: classify runs vs pair chunks, then
+        // execute all pair scatters and all bulk copies (chunked at 256 KiB)
+        // in one `each_under` call across 6 threads with zero Box allocations.
+        const MOVE_CHUNK: usize = 256 << 10;
+        let mut at = 0u64;
+        let mut copies = Vec::with_capacity(dirty.len());
+        // (copy_idx, from_ptr, slice_start, slice_end, pair_byte_offset_in_copy)
+        let mut pair_chunks: Vec<(usize, usize, usize, usize, u64)> = Vec::new();
+        for (ci, (shadow, ranges)) in dirty.iter().enumerate() {
+            let from = shadow.card_data() as usize;
+            let mut runs = Vec::new();
+            let mut total_words = 0usize;
+            let mut chunk_start = 0usize;
+            let mut chunk_words = 0usize;
+            for (ri, &(a, b)) in ranges.iter().enumerate() {
+                if short(&(a, b)) {
+                    chunk_words += (b - a) / 4;
+                } else {
+                    runs.push((a, at, b - a));
+                    at += ((b - a) as u64).next_multiple_of(16);
+                }
+                if ri + 1 - chunk_start >= RUNS_AT_A_TIME {
+                    if chunk_words > 0 {
+                        pair_chunks.push((ci, from, chunk_start, ri + 1, total_words as u64 * 8));
+                        total_words += chunk_words;
+                        chunk_words = 0;
+                    }
+                    chunk_start = ri + 1;
+                }
+            }
+            if chunk_words > 0 {
+                pair_chunks.push((ci, from, chunk_start, ranges.len(), total_words as u64 * 8));
+                total_words += chunk_words;
+            }
+            copies.push(Copy { runs, pairs: (at, total_words as u32) });
+            at += (total_words as u64 * 8).next_multiple_of(16);
+        }
+        if at == 0 {
+            return None;
+        }
+        let memory = memory(host, at)?;
+        let mut move_bytes = 0u64;
+        let mut move_runs = 0u64;
+        let mut move_chunks: Vec<(usize, usize, usize)> = Vec::new();
+        for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+            let from = shadow.card_data() as usize;
+            move_runs += copy.runs.len() as u64;
+            for &(a, to, n) in &copy.runs {
+                move_bytes += n as u64;
+                let mut off = 0;
+                while off < n {
+                    let take = MOVE_CHUNK.min(n - off);
+                    move_chunks.push((from + a + off, memory.data + to as usize + off, take));
+                    off += take;
+                }
+            }
+        }
+        let n_pairs = pair_chunks.len();
+        let total_work = n_pairs + move_chunks.len();
+        let one = |i: usize| {
+            if i < n_pairs {
+                let (ci, from, s0, s1, pair_off) = pair_chunks[i];
+                let ranges = &dirty[ci].1[s0..s1];
+                let mut to = (memory.data + copies[ci].pairs.0 as usize + pair_off as usize) as *mut [u32; 2];
+                for &(a, b) in ranges {
+                    if !short(&(a, b)) {
+                        continue;
+                    }
+                    for offset in (a..b).step_by(4) {
+                        // SAFETY: inside the copy's mapping and upload memory.
+                        unsafe {
+                            let word = ((from + offset) as *const u32).read_unaligned();
+                            to.write([offset as u32, word]);
+                            to = to.add(1);
+                        }
+                    }
+                }
+            } else {
+                let (src, dst, len) = move_chunks[i - n_pairs];
+                // SAFETY: non-overlapping slices inside the copy and upload memory.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        };
+        if total_work <= 1 {
+            if total_work == 1 {
+                one(0);
+            }
+        } else {
+            crate::land::each_under(total_work, &one);
+        }
+        STATS[0].fetch_add(move_bytes, Ordering::Relaxed);
+        STATS[1].fetch_add(move_runs, Ordering::Relaxed);
+        STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+        STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return Some(Own { memory, copies });
+    }
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
@@ -264,7 +361,7 @@ impl Own {
         &self,
         host: &Host,
         list: &ID3D12GraphicsCommandList,
-        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        dirty: &[(std::sync::Arc<Shadow>, std::sync::Arc<Vec<(usize, usize)>>)],
         looked: impl Fn(&Shadow) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;

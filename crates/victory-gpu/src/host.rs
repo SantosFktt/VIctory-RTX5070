@@ -4324,7 +4324,7 @@ impl Host {
             }) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), Vec::new()));
+                    dirty.push((shadow.clone(), Arc::new(Vec::new())));
                 }
             }
         }
@@ -4362,7 +4362,7 @@ impl Host {
                             continue;
                         };
                         if own.is_none() {
-                            for &(a, b) in ranges {
+                            for &(a, b) in ranges.iter() {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
                         }
@@ -4435,7 +4435,9 @@ impl Host {
             dirty
                 .into_iter()
                 .map(|(shadow, ranges)| {
-                    crate::shadow::recycle_dirty(ranges);
+                    if let Ok(ranges) = Arc::try_unwrap(ranges) {
+                        crate::shadow::recycle_dirty(ranges);
+                    }
                     shadow
                 })
                 .collect()
@@ -7963,6 +7965,9 @@ impl Batch {
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
         self.front = true;
+        if crate::watch::submit_trim() {
+            self.ahead.reserve(spans.len());
+        }
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }

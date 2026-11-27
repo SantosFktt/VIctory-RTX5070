@@ -147,6 +147,30 @@ pub(crate) fn pool_scratch() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_POOL_SCRATCH"))
 }
 
+/// `VICTORY_SEND_FAST=1`: share `Arc<Vec<_>>` between `card_dirty` and `SentRuns`
+/// (zero 1.8 MB clone) and unify `send::take` pairs + bulk moves into one
+/// single-pass `each_under` dispatch across 6 threads.
+pub(crate) fn send_fast() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SEND_FAST") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_FAST"))
+}
+
+/// `VICTORY_SUBMIT_TRIM=1`: keep `GUARDS` lock in `guard()` when no holes need
+/// Windows queries, avoid `Vec` alloc in `publish`, and pre-size `detach`,
+/// `take_along`, `carded_copies`, and `Batch::ahead`.
+pub(crate) fn submit_trim() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SUBMIT_TRIM") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SUBMIT_TRIM"))
+}
+
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
 /// guarded, with the range held in [`ASKING`] and not under this lock. Under
@@ -737,7 +761,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // now on. (The range is still held: no other asking of any of it came
     // between.)
     if guards_asked && light() {
-        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+        if submit_trim() {
+            publish_pairs(&pages);
+        } else {
+            publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+        }
     }
     Some(answer)
 }
@@ -815,7 +843,11 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
         now
     };
     if guards_asked && light() {
-        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+        if submit_trim() {
+            publish_pairs(&pages);
+        } else {
+            publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+        }
     }
     Some(now)
 }
@@ -1139,6 +1171,21 @@ fn publish(pages: &[usize]) {
             PUBLISHED.set(page);
             // (Put there since: whoever did clears the bit after this is
             // set, or its own bit is found here.)
+            if BESIDE.any(page, page + 1) {
+                PUBLISHED.clear(page);
+            }
+        }
+    }
+}
+
+fn publish_pairs(pages: &[(usize, u16)]) {
+    if pages.is_empty() {
+        return;
+    }
+    let g = guards();
+    for &(page, _) in pages {
+        if g.clean.contains(page) || g.held.contains(page) {
+            PUBLISHED.set(page);
             if BESIDE.any(page, page + 1) {
                 PUBLISHED.clear(page);
             }
@@ -1745,40 +1792,80 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let unsure: Vec<usize> = {
-        let g = guards_timed();
+    let trim = submit_trim();
+    let rest = rest();
+    let mut g = if trim {
+        let mut g = guards_timed();
         if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
-            // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
             return Some(Vec::new());
         }
-        g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
-    };
-    let mut came: Vec<(usize, bool)> = Vec::new();
-    let mut uncommitted_until = first;
-    for block in unsure {
-        // One question for the blocks of a region.
-        if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
+        let unsure: Vec<usize> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
+        if unsure.is_empty() {
             #[cfg(feature = "diagnostics")]
-            tally(9, 1);
+            tally(4, 1);
+            g
+        } else {
+            drop(g);
+            let mut came: Vec<(usize, bool)> = Vec::new();
+            let mut uncommitted_until = first;
+            for block in unsure {
+                if block >= uncommitted_until {
+                    uncommitted_until = uncommitted_end(block);
+                    #[cfg(feature = "diagnostics")]
+                    tally(9, 1);
+                }
+                if block >= uncommitted_until {
+                    came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+                }
+            }
+            g = guards_timed();
+            #[cfg(feature = "diagnostics")]
+            tally(4, 1);
+            for &(block, view) in &came {
+                if g.absent.remove(block) && !view {
+                    g.foreign.insert(block);
+                }
+            }
+            g
         }
-        if block >= uncommitted_until {
-            // The hole may have been given up, and its address be the
-            // title's heap's, or code's, now: not ours to guard.
-            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+    } else {
+        let unsure: Vec<usize> = {
+            let g = guards_timed();
+            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+                // Nothing written, mapped or new since the range was last taken.
+                #[cfg(feature = "diagnostics")]
+                tally(3, 1);
+                return Some(Vec::new());
+            }
+            g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
+        };
+        let mut came: Vec<(usize, bool)> = Vec::new();
+        let mut uncommitted_until = first;
+        for block in unsure {
+            // One question for the blocks of a region.
+            if block >= uncommitted_until {
+                uncommitted_until = uncommitted_end(block);
+                #[cfg(feature = "diagnostics")]
+                tally(9, 1);
+            }
+            if block >= uncommitted_until {
+                // The hole may have been given up, and its address be the
+                // title's heap's, or code's, now: not ours to guard.
+                came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+            }
         }
-    }
-    let rest = rest();
-    let mut g = guards_timed();
-    #[cfg(feature = "diagnostics")]
-    tally(4, 1);
-    for &(block, view) in &came {
-        if g.absent.remove(block) && !view {
-            g.foreign.insert(block);
+        let mut g = guards_timed();
+        #[cfg(feature = "diagnostics")]
+        tally(4, 1);
+        for &(block, view) in &came {
+            if g.absent.remove(block) && !view {
+                g.foreign.insert(block);
+            }
         }
-    }
+        g
+    };
     // The range's blocks that are neither clean nor known to be holes. A
     // frame asks about some 10 GB of view memory, 150,000 blocks, nearly all
     // clean.

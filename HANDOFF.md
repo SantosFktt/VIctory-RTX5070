@@ -285,6 +285,13 @@ Entrar no gameplay com a tela bloqueada: `-Env 'VICTORY_KEYS=60:Enter,75:Enter,9
   - `VICTORY_HEAP_SYNC_FINE`: chunks paralelos de 1–2 páginas e 32 slots em `descriptor::sync_heaps` (antes 8 páginas / 256 slots deixavam `VIEW_THREADS=4` ociosas) + buffers thread-local reutilizáveis para `page_bytes` e `changed`.
   - `VICTORY_CARD_STEPS_FAST`: pula `Does::Refresh` em `does_of` quando não há `Step::Copy` na submissão (~5,5× menos elementos em `plan`), fast-reject em `cut_for` evitando duplicar `does_of`+`plan`, e `descriptor::constant_slots_batch` + `host::retire_resources` (1 lock `SHADER_HEAPS` + 1 lock `RETIRED` por thread em vez de 2.300/frame).
   - A/B mesma sessão sobre `POOL_SCRATCH=1` (`run-20261127-014429.log`, prisão ~4,3–4,5k draws): base **36,4 ms** (mediana 35,9) → só `HEAP_SYNC_FINE` **35,5 ms** (`SyncedHeaps` 3,0 → 1,7 ms; ciclo 2: 35,3 → 34,5 ms, `SyncedHeaps` 2,8 → 1,4 ms) → só `CARD_STEPS_FAST` **35,1 ms** → **ambas 34,6 ms (mediana 33,9 ms = 29,5 fps; print `victory-ab3.png` marcando 30 fps / 33,7 ms em 4.317 draws, imagem ok)**.
+- **Comparação 540p × 720p com as 3 chaves acima (prisão ~4,37–4,41k draws):**
+  - 540p (`run-20261127-015247.log`): **29,2 fps (34,2 ms)**, submit 31,9 ms, GPU 72%, 4.373 draws (`victory-540p.png`, ok).
+  - 720p (`VICTORY_RENDER_SCALE=0.6667`, `run-20261127-015831.log`): **26,2 fps (38,1 ms)**, submit 35,1 ms, GPU 77%, 4.408 draws (`victory-720p.png`, bem mais nítido — GPU ainda tem 23% de folga, gargalo continua sendo CPU na `victory-submit`).
+- **`VICTORY_SEND_FAST=1` e `VICTORY_SUBMIT_TRIM=1` (GANHO — ligadas em `play-5070.ps1`):**
+  - `VICTORY_SEND_FAST`: `SentRuns` compartilha `Arc<Vec<_>>` com `card_dirty` (elimina clone de 1,8 MB/frame em 720p) + `send::take` unificado em 1 passagem e 1 único `each_under` de 6 threads para pares e cópias (chunks de 256 KiB).
+  - `VICTORY_SUBMIT_TRIM`: mantém lock `GUARDS` em `guard()` quando não há buracos a consultar no Windows (109/110 vezes), `publish_pairs` sem alocar `Vec`, pré-alocação em `detach`, `take_along`, `carded_copies` e `Batch::ahead`.
+  - A/B mesma sessão em 720p (`run-20261127-021457.log`, prisão ~4,32–4,44k draws): `card` caiu de **6,3 → 5,7 ms** em todas as 4 fases com `SEND_FAST` (−0,6 ms consistente); frame caiu **38,8 → 38,3 ms** (mediana 38,4 → 37,6) no ciclo 1 e **38,2 → 37,7 ms** (mediana 37,7 → 37,3) no ciclo 2. Imagem 720p conferida (`victory-ab4-720p.png`, ok).
 
 ## Ideias / próximos passos (em ordem)
 
