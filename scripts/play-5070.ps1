@@ -67,6 +67,12 @@ if ($true) {
     # Reuse compact run/dirty/written buffers and pre-size hot submit vectors (A/B same session:
     # merge_under_writes 5.0 -> 2.9 ms, frame 37.5 -> 35.5 / 36.4 -> 35.1 ms, picture verified).
     $tuned.VICTORY_POOL_SCRATCH = '1'
+    # Finer parallel chunks + thread-local buffers in sync_heaps (A/B: SyncedHeaps wait 3.0 -> 1.4-1.7 ms,
+    # frame -0.8..-0.9 ms, picture verified).
+    $tuned.VICTORY_HEAP_SYNC_FINE = '1'
+    # Skip unused Does::Refresh without Step::Copy, fast-reject cut_for, batch constant_slots + retirements
+    # (A/B: frame -1.0..-1.3 ms; together with HEAP_SYNC_FINE: 36.4 -> 34.6 ms / median 33.9 ms, 29-30 fps).
+    $tuned.VICTORY_CARD_STEPS_FAST = '1'
     # Windows in card memory the CPU fills through the bus (with MIN_KB=64: 36.9 -> 36.0-36.7 ms, picture right).
     $tuned.VICTORY_WINDOWS_BAR_MB = '2048'
     # Indirect dispatches past 65,535 groups run as asked: the RTX 5070 (driver 621.40) runs every

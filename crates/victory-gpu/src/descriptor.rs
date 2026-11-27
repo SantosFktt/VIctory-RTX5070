@@ -284,6 +284,19 @@ impl Drop for SyncedHeaps {
     }
 }
 
+/// `VICTORY_HEAP_SYNC_FINE=1`: finer parallel chunks for `sync_heaps`
+/// (`VIEW_THREADS` active even on 4-12 pages/submission) and recycled
+/// thread-local read/changed buffers.
+#[cfg(windows)]
+fn heap_sync_fine() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HEAP_SYNC_FINE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SYNC_FINE"))
+}
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
@@ -322,10 +335,12 @@ pub(crate) fn sync_heaps() {
         let mirrored_count = heap.desc.count.min(host.count());
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
+        let fine = heap_sync_fine();
+        let at_a_time = if fine { 32 } else { SYNC_AT_A_TIME };
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
-        crate::land::each_view(true, before.len().div_ceil(SYNC_AT_A_TIME), &|n| {
-            for &index in before.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
+        crate::land::each_view(true, before.len().div_ceil(at_a_time), &|n| {
+            for &index in before.chunks(at_a_time).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
                 } else {
@@ -356,82 +371,93 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
-        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(SYNC_PAGES).map(|_| Default::default()).collect();
-        crate::land::each_view(true, found.len(), &|n| {
+        let sync_pages = if fine {
+            if parts.len() <= 16 { 1 } else { 2 }
+        } else {
+            SYNC_PAGES
+        };
+        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(sync_pages).map(|_| Default::default()).collect();
+        let process_chunk = |n: usize| {
             let mut out = SyncPart::default();
-            let mut page_bytes: Vec<u8> = Vec::new();
-            let mut changed: Vec<u32> = Vec::new();
-            for &(from, to) in parts.chunks(SYNC_PAGES).nth(n).unwrap_or_default() {
-                // The page's records are read through the kernel, into a
-                // copy: a page the title unmaps meanwhile fails the read
-                // where 2,048 reads in place would fault.
-                page_bytes.resize(to - from, 0);
-                if !crate::host::read_into(from as *const u8, &mut page_bytes) {
-                    continue;
-                }
-                out.pages += 1;
-                out.views += u64::from(crate::watch::guarded(from, to));
-                out.bytes += (to - from) as u64;
-                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                let Some(records) = page_bytes.get((start + first * step) as usize - from..) else {
-                    continue;
-                };
-                let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
-                out.looked += count;
-                // Only the records that are not the ones last seen
-                // there (`host::Copied::changes`).
-                changed.clear();
-                // SAFETY: the parts are ranges of the heap apart from one
-                // another, and only records that lie whole in one are its.
-                unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
-                for &index in &changed {
-                    let at = (u64::from(index) - first) as usize * step as usize;
-                    let word = |n: usize| {
-                        records
-                            .get(at + 4 * n..at + 4 * n + 4)
-                            .and_then(|b| b.try_into().ok())
-                            .map_or(0, u32::from_le_bytes)
-                    };
-                    if !samplers && word(0) == VIEW_TAG {
-                        // A draw's own table: the draw makes what it
-                        // reads of it (`draw.rs` `tables`).
-                        if host.copied_tabled(index, frame) {
-                            out.tabled += 1;
-                            continue;
-                        }
-                        // Buffer views and placed textures get no host
-                        // slot from this anyway, they wait for a draw
-                        // or a pass: noted some frames on, unless a
-                        // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
-                            out.wait.push(index);
-                            continue;
-                        }
+            let mut run_with = |page_bytes: &mut Vec<u8>, changed: &mut Vec<u32>| {
+                for &(from, to) in parts.chunks(sync_pages).nth(n).unwrap_or_default() {
+                    let len = to - from;
+                    if page_bytes.len() < len {
+                        page_bytes.resize(len.max(crate::watch::PAGE), 0);
                     }
-                    // No view, in a slot that shows none: nothing to make or
-                    // unmake (32,000 of 41,000 a frame on the water, run
-                    // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
-                        out.nothing += 1;
+                    let slice = &mut page_bytes[..len];
+                    if !crate::host::read_into(from as *const u8, slice) {
                         continue;
                     }
-                    out.make.push(index);
-                    out.kinds[if samplers {
-                        3
-                    } else if word(0) != VIEW_TAG {
-                        0
-                    } else if word(2) >> KIND_SHIFT == 0 {
-                        1
-                    } else {
-                        2
-                    }] += 1;
+                    out.pages += 1;
+                    out.views += u64::from(crate::watch::guarded(from, to));
+                    out.bytes += len as u64;
+                    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                    let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                    let Some(records) = slice.get((start + first * step) as usize - from..) else {
+                        continue;
+                    };
+                    let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
+                    out.looked += count;
+                    changed.clear();
+                    // SAFETY: the parts are ranges of the heap apart from one
+                    // another, and only records that lie whole in one are its.
+                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
+                    for &index in changed.iter() {
+                        let at = (u64::from(index) - first) as usize * step as usize;
+                        let word = |n: usize| {
+                            records
+                                .get(at + 4 * n..at + 4 * n + 4)
+                                .and_then(|b| b.try_into().ok())
+                                .map_or(0, u32::from_le_bytes)
+                        };
+                        if !samplers && word(0) == VIEW_TAG {
+                            if host.copied_tabled(index, frame) {
+                                out.tabled += 1;
+                                continue;
+                            }
+                            if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                                out.wait.push(index);
+                                continue;
+                            }
+                        }
+                        if word(0) != VIEW_TAG && host.shows_none(index) {
+                            out.nothing += 1;
+                            continue;
+                        }
+                        out.make.push(index);
+                        out.kinds[if samplers {
+                            3
+                        } else if word(0) != VIEW_TAG {
+                            0
+                        } else if word(2) >> KIND_SHIFT == 0 {
+                            1
+                        } else {
+                            2
+                        }] += 1;
+                    }
                 }
+            };
+            if fine {
+                thread_local! {
+                    static PAGE_BYTES: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                    static CHANGED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                PAGE_BYTES.with_borrow_mut(|pb| CHANGED.with_borrow_mut(|ch| run_with(pb, ch)));
+            } else {
+                let mut page_bytes: Vec<u8> = Vec::new();
+                let mut changed: Vec<u32> = Vec::new();
+                run_with(&mut page_bytes, &mut changed);
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
-        });
+        };
+        if fine && found.len() <= 1 {
+            if found.len() == 1 {
+                process_chunk(0);
+            }
+        } else {
+            crate::land::each_view(true, found.len(), &process_chunk);
+        }
         drop(copied);
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -451,8 +477,8 @@ pub(crate) fn sync_heaps() {
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
-        crate::land::each_view(true, make.len().div_ceil(SYNC_AT_A_TIME), &|n| {
-            for &index in make.chunks(SYNC_AT_A_TIME).nth(n).unwrap_or_default() {
+        crate::land::each_view(true, make.len().div_ceil(at_a_time), &|n| {
+            for &index in make.chunks(at_a_time).nth(n).unwrap_or_default() {
                 host.mirror(index, start + u64::from(index) * step, false);
             }
         });
@@ -655,6 +681,43 @@ pub(crate) fn constant_slot(
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.constant_at(index, buffer, gpu, size);
+    }
+}
+
+/// Batch version of [`constant_slot`]: holds `SHADER_HEAPS` once per call, uses
+/// a pre-fetched `base_gpu` for `buffer`, and retires replaced resources in one lock.
+#[cfg(windows)]
+pub(crate) fn constant_slots_batch(
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    base_gpu: u64,
+    items: impl Iterator<Item = (usize, u32, u64, u32)>,
+) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut retired = Vec::new();
+    let mut last_heap = 0usize;
+    let mut last_host: Option<&host::HostHeap> = None;
+    for (heap, index, gpu, size) in items {
+        let host = if heap == last_heap {
+            last_host
+        } else {
+            last_heap = heap;
+            last_host = heaps
+                .iter()
+                .any(|&(_, _, h)| h == heap)
+                // SAFETY: registered heaps are live while `SHADER_HEAPS` is read-locked.
+                .then(|| unsafe { &*(heap as *const Heap) }.host.get().and_then(|h| h.as_ref()))
+                .flatten();
+            last_host
+        };
+        if let Some(host) = host {
+            if let Some(old) = host.constant_at_batched(index, buffer, base_gpu, gpu, size) {
+                retired.push(old);
+            }
+        }
+    }
+    drop(heaps);
+    if !retired.is_empty() {
+        crate::host::retire_resources(retired);
     }
 }
 

@@ -103,6 +103,18 @@ fn placed_order() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
 }
 
+/// `VICTORY_CARD_STEPS_FAST=1`: skip unused `Does::Refresh` entries when a
+/// submission has no `Step::Copy`, fast-reject `cut_for` when no fill behind a
+/// placed copy touches it, and batch `constant_slot` + `retire_resources`.
+fn fast_card_steps() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CARD_STEPS_FAST") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_FAST"))
+}
+
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
@@ -427,8 +439,14 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Forward>) {
+    let fast = fast_card_steps();
+    let keep_refreshes = !fast
+        || runs
+            .iter()
+            .any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..))));
     let cap = if crate::watch::pool_scratch() {
-        runs.iter().map(|l| l.deferred().copies.len()).sum()
+        let total: usize = runs.iter().map(|l| l.deferred().copies.len()).sum();
+        if keep_refreshes { total } else { (total / 4).max(64) }
     } else {
         0
     };
@@ -495,11 +513,16 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     }
                 }
                 &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
-                Step::Refresh(shadow, at, len) => Does::Refresh {
-                    shadow: Arc::as_ptr(shadow) as usize,
-                    from: *at,
-                    to: *at + *len,
-                },
+                Step::Refresh(shadow, at, len) => {
+                    if !keep_refreshes {
+                        continue;
+                    }
+                    Does::Refresh {
+                        shadow: Arc::as_ptr(shadow) as usize,
+                        from: *at,
+                        to: *at + *len,
+                    }
+                }
                 Step::Run(_) => Does::Run,
                 Step::Placed(p) => Does::Placed { dst: p.dst, src: p.src, len: p.len },
                 Step::GpuWrite(..) | Step::Host(..) => continue,
@@ -522,6 +545,43 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
     if first + 1 == runs.len() {
         return None;
+    }
+    if fast_card_steps() {
+        // Without `Step::Copy` or `Step::Run`, only a `Step::Fill` behind a
+        // `Step::Placed` that reads its destination (and isn't forwarded by
+        // `FORWARD_PLACED`) can trigger `BEHIND_PLACED`.
+        let forwarding = place::forward();
+        let mut placed: Vec<(usize, usize, bool)> = Vec::new();
+        let mut needs_full = false;
+        'scan: for list in &runs[first..] {
+            for step in &list.deferred().copies {
+                match step {
+                    Step::Copy(..) | Step::Run(_) => {
+                        needs_full = true;
+                        break 'scan;
+                    }
+                    Step::Placed(p) => placed.push((p.dst, p.dst + p.len, p.forward.is_some())),
+                    &Step::Fill(_, src, len, ref to) if len > 0 => {
+                        if let Some(&(dst, end, has_fwd)) = placed.iter().rev().find(|&&(d, e, _)| meet((d, e), (src, src + len))) {
+                            let forwarded = forwarding
+                                && has_fwd
+                                && matches!(to, Some(FillTo::Slot(..)))
+                                && src >= dst
+                                && src + len <= end
+                                && (src - dst) % 256 == 0;
+                            if !forwarded {
+                                needs_full = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !needs_full {
+            return None;
+        }
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
@@ -898,16 +958,28 @@ impl Host {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+        if fast_card_steps() {
+            crate::land::each_under(parts, &|part| {
+                let items = ops.iter().filter_map(|op| match &op.to {
+                    To::Slot(heap, index) if *index as usize / 4 % parts == part => {
+                        Some((*heap, *index, gpu + op.at, op.len as u32))
+                    }
+                    _ => None,
+                });
+                crate::descriptor::constant_slots_batch(&own.between, gpu, items);
+            });
+        } else {
+            crate::land::each_under(parts, &|part| {
+                for op in &ops {
+                    if let To::Slot(heap, index) = &op.to
+                        && *index as usize / 4 % parts == part
+                    {
+                        // (A heap that is gone: nothing can read the slot.)
+                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    }
                 }
-            }
-        });
+            });
+        }
         // The forwarded fills' slots show their copy's own buffer.
         for f in &forwards {
             crate::descriptor::constant_slot(f.heap, f.index, &f.buffer, f.gpu, f.len);

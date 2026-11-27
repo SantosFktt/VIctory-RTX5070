@@ -281,6 +281,10 @@ Entrar no gameplay com a tela bloqueada: `-Env 'VICTORY_KEYS=60:Enter,75:Enter,9
 - **`VICTORY_POOL_SCRATCH=1` (GANHO — ligado em `play-5070.ps1`):**
   - Pools reutilizáveis de runs compactos `(u16, u16)` (4 bytes vs 16) em `merge_under_writes` com reserva única em `card.dirty`, `joined_in_place` + `DIRTY_POOL` em `take_card_dirty`/`card_before`, `watch::writes_into` com scratch thread-local, e pré-alocação em `does_of`, `refresh_front`, `front_spans`, `stale_under_flights`, `ask_once` e `detach_parts`.
   - A/B mesma sessão (`run-20261127-013017.log`, prisão ~4,3–4,5k draws): `merge_under_writes` caiu de **4,8–5,1 ms → 2,8–2,9 ms (−2,0 ms)**; frame caiu de **37,5 → 35,5 ms** (mediana 36,9 → 35,2) no ciclo 1 e **36,4 → 35,1 ms** (mediana 35,9 → 34,6, ~28,9 fps) no ciclo 2. Parte do ganho (~0,85 ms) virou espera maior em `SyncedHeaps::drop` (1,8 → 2,7 ms), mostrando que o próximo alvo direto é `sync_heaps` + `watch::guards`. Imagem conferida por print (`victory-ab2.png`, ok).
+- **`VICTORY_HEAP_SYNC_FINE=1` e `VICTORY_CARD_STEPS_FAST=1` (GANHO — ligadas em `play-5070.ps1`):**
+  - `VICTORY_HEAP_SYNC_FINE`: chunks paralelos de 1–2 páginas e 32 slots em `descriptor::sync_heaps` (antes 8 páginas / 256 slots deixavam `VIEW_THREADS=4` ociosas) + buffers thread-local reutilizáveis para `page_bytes` e `changed`.
+  - `VICTORY_CARD_STEPS_FAST`: pula `Does::Refresh` em `does_of` quando não há `Step::Copy` na submissão (~5,5× menos elementos em `plan`), fast-reject em `cut_for` evitando duplicar `does_of`+`plan`, e `descriptor::constant_slots_batch` + `host::retire_resources` (1 lock `SHADER_HEAPS` + 1 lock `RETIRED` por thread em vez de 2.300/frame).
+  - A/B mesma sessão sobre `POOL_SCRATCH=1` (`run-20261127-014429.log`, prisão ~4,3–4,5k draws): base **36,4 ms** (mediana 35,9) → só `HEAP_SYNC_FINE` **35,5 ms** (`SyncedHeaps` 3,0 → 1,7 ms; ciclo 2: 35,3 → 34,5 ms, `SyncedHeaps` 2,8 → 1,4 ms) → só `CARD_STEPS_FAST` **35,1 ms** → **ambas 34,6 ms (mediana 33,9 ms = 29,5 fps; print `victory-ab3.png` marcando 30 fps / 33,7 ms em 4.317 draws, imagem ok)**.
 
 ## Ideias / próximos passos (em ordem)
 
