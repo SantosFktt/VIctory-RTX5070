@@ -62,6 +62,8 @@ if ($true) {
     if (-not $Safe) { $tuned.VICTORY_JOIN_PARTS = '12' }
     # Together with the two above: 38.3 -> 37.1 ms in the prison (bench-5070.ps1, 2026-11-26).
     $tuned.VICTORY_UNDER_THREADS = '6'; $tuned.VICTORY_WIDE_SPIN = '50'
+    # card_dirty looks only at touched copies (A/B same session: ~0.7 ms less a frame).
+    $tuned.VICTORY_CARD_TOUCHED_LIST = '1'
     # Indirect dispatches past 65,535 groups run as asked: the RTX 5070 (driver 621.40) runs every
     # group once (`card_runs_wide_indirect_dispatches`, 2026-11-25).
     $tuned.VICTORY_INDIRECT_WIDE = '2'
