@@ -174,9 +174,16 @@ Usuário aprovou a ordem ("Sim, começa").
   ociosa esperando a placa: **ali o limite é a GPU**, não a CPU. O pouso roda ao lado do envio (não soma
   no frame). Em ação (relato do usuário, 4,5–6,3k draws) o limite é a CPU (`victory-submit` ~40 ms):
   medir ação exige o usuário jogando; a cena automática não serve para isso.
-- Próximas ideias: (a) GPU no barco: ligar `VICTORY_GPU_TIMING` para ver quanto da placa é trabalho
-  nosso (comparações/cópias na placa) e não do jogo; (b) CPU em ação: sessão com o usuário jogando +
-  `VICTORY_REFRESH_SPLIT=1`.
+- **GPU no barco (`run-20261127-174736.log`, `VICTORY_GPU_TIMING=1;VICTORY_D3D12_DRED=1`, 10 fps por
+  serializar listas):** comandos com nota somam **~19,9 ms/frame** de placa: indirect 10,4 ms (3.447),
+  dispatch 6,6 (1.174), *alias copy* (nosso) 1,1 (85), draw 1,0, mesh 0,6, copy 0,1. O que não tem nota
+  são as listas nossas (passes das cópias na placa, preludes). Linha "host copies in the card's memory":
+  **79 MB/frame enviados à placa em ~1.330 faixas e 14.064 pedaços comparados na placa** (~900 MB lidos/
+  frame só para achar o que os shaders escreveram), 570 buscados de volta (27 MB), 29 esperas (4,4 ms).
+  Estimativa: ~3–6 ms de placa nossos. **Próximo alvo de GPU:** comparar menos pedaços (só os que algum
+  dispatch/draw pode ter escrito) e enviar menos (79 MB/frame). Mudança de projeto; medir antes com
+  contadores por motivo de comparação.
+- CPU em ação: precisa do usuário jogando + `VICTORY_REFRESH_SPLIT=1`.
 
 ## Resumo do plano do Antigravity (fechado em 27/11)
 - Fase 0 + DPI: **feito** (−1,0 a −1,4 GB privada, janela 1813x1020). Commit 42da124.
