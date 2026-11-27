@@ -8,7 +8,14 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-11-27 13:40.
+Última atualização: 2026-11-27 18:00.
+
+## Repositório público na conta SantosFktt (2026-11-27)
+
+- O projeto passou a ser publicado só em **github.com/SantosFktt/VIctory-RTX5070** (fork de
+  avatarmanz/VIctory-7900XTX). `origin` aponta para lá.
+- Próximo: pedido de inclusão no PortWatch VI (issue em 4lwayz/portwatch-vi), com rascunho
+  revisado pelo usuário antes de postar.
 
 ## Compute wave64 recusados pela RTX 5070 (`0x80070057`) — corrigido offline (2026-11-27)
 
@@ -147,9 +154,7 @@ Porte sistemático de `Belobug/VIctory-Belobug-AMD` (branch `a-publier`) adaptad
     `-Env 'VICTORY_FORWARD_PLACED=0;VICTORY_PLACED_ORDER=0'`.
 
 - `main` (= `nvidia-merge`, o fork VIctory-NVIDIA juntado) **enviado para o GitHub**
-  (`origin/main`, 2026-11-26 ~11:00, com aprovação do usuário). A conta logada aqui é
-  **SantosFktt**, agora colaboradora com escrita em SantosFktt/VIctory-RTX5070.
-  Cada push novo ainda pede o ok do usuário.
+  (`origin/main`, 2026-11-26 ~11:00, com aprovação do usuário). Cada push novo ainda pede o ok do usuário.
 - README com o hardware real e as medições: feito (commit 75592a6).
 - Rodadas longas J/K/L: feitas (tabela abaixo).
 - Rodadas M/N (`VICTORY_PLACED_ORDER`): feitas, sem ganho (ver "Gargalo atual").
@@ -201,7 +206,7 @@ paginação: automático, 2 GB (pouco: ver abaixo).
 ## Onde está tudo
 
 - Repositório: `C:\gta6\VIctory-RTX5070` (Rust, D3D12). `origin` =
-  github.com/SantosFktt/VIctory-RTX5070 (o nome diz 5090, a placa é 5070).
+  github.com/SantosFktt/VIctory-RTX5070 (conta pública do projeto; a única logada no `gh`).
   `upstream` = avatarmanz/VIctory-7900XTX. `nvidia` = trustno1-coder/VIctory-NVIDIA.
 - Jogo: pasta em `victory.toml` (`game_dir`, git-ignorado). Cache/dados em
   `C:\gta6\victory-cache` e `C:\gta6\victory-data`.
