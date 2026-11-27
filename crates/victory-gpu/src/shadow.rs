@@ -683,7 +683,10 @@ fn take_card_dirty(shadow: &Arc<Shadow>, sent_as: u64, fetched: u64, out: &mut V
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                // (Left with room for as many: thousands of runs a frame
+                // went in one by one, the list grown from nothing each time.)
+                let room = dirty.len();
+                let ranges = joined(std::mem::replace(&mut *dirty, Vec::with_capacity(room)));
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -2193,7 +2196,10 @@ fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 #[target_feature(enable = "avx2")]
 unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    // Some 330 runs a page (prison: 86,000 in 260 pages a frame); grown from
+    // nothing that was nine reallocations a page. (Room for the most there
+    // can be, 128 KB a page, was twice as slow: 5.7 -> 11 ms a frame.)
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity((title.len() / 128).max(16));
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => runs.push((from, len)),
