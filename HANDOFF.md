@@ -64,6 +64,39 @@ Usuário aprovou a ordem ("Sim, começa").
   (palavras 4–5 do `resource`) e `FirstElement`/`NumElements` do `desc` mudam a cada buffer de anel do
   jogo, então zerar não serve; precisa de dado (contar valores distintos por palavra) antes de mudar.
 
+### Passo 2 em andamento: vazamento de `VIEWS.shapes`
+- Sonda nova `VICTORY_SHAPE_SPREAD=1` (desligada por padrão): `descriptor::shape_spread()`, chamada
+  na linha "memory, more" do `copystat.rs`, 1×/min, copia os últimos 200k shapes e loga
+  "memory, shapes of placed views: ..." com nº de valores distintos por palavra (`u`, `r0..r13` =
+  descrição do recurso, `d0..d13` = palavras da view sem o endereço) quando > 8.
+- **Sonda medida (`run-20261127-151057.log`)**, 200k shapes, 99,8 % de buffers: variam `r1` (~7,4k
+  valores, ex. `0x3897c98a`), `r13` (2–4k), `d3` (17–26k), `d9` (~9k) — **todos padding** das structs
+  D3D12 (r1 antes do `Alignment`, r13 fim do `D3D12_RESOURCE_DESC` de 52→56 B, d3 antes do union
+  do SRV, d9 depois do `Flags` do union de buffer). Reais: `r4` Width (4–6k), `d6` NumElements
+  (3–6k), `d4` FirstElement (0,7–2,8k).
+- **Correção `VICTORY_SHAPE_NORM=1`** (desligada por padrão no código): `descriptor::without_padding`
+  em `create_placed_srv`/`create_placed_uav` zera r1, r13, d3 (só SRV; no UAV d3 é FirstElement alto) e
+  d9 (só views de buffer, `desc[1]==1`). Teste `padding_is_no_part_of_a_shape` + os 10 de
+  `descriptor::tests` ok.
+- **1ª medição (`run-20261127-152115.log`, NORM em buffers E texturas):** shapes kept **61.998** (era
+  2,5–3,2 M), bloco de 464 MB sumiu; privada −0,1 a −0,2 GB aos 300–360 s; 0 device lost. **MAS a camisa
+  havaiana do homem ao fundo (cutscene do barco) saiu em blocos rosa/verde/roxo** (no print da rodada
+  145100, mesmo momento, era branca com flores) → zerar as palavras de TEXTURAS quebra (console guarda
+  algo ali; textura tem layout `0x105` próprio do console). Recorte salvo no scratchpad (`shirt-norm.png`).
+- **Corrigido:** `without_padding` agora só mexe em views de buffer (`resource[0]==1`, 99,8 % dos
+  shapes). Teste atualizado (textura fica intacta).
+- **2ª medição (`run-20261127-153217.log`, só buffers):** shapes kept 63.509; 0 device lost; a camisa
+  veio tie-dye roxo/azul, limpa → **o jogo sorteia a roupa desse NPC** (3 rodadas, 3 estampas); a
+  "quebra" da 1ª provavelmente era outra estampa. Mantida a versão só-buffers por segurança (mesmo ganho).
+- **Crescimento dos shapes:** sem NORM (`145100`) ~7.500/s, **bateu o teto 4.194.304 aos ~826 s**
+  (14 min; depois disso toda view nova vira entrada da tabela comum, sem limite). Com NORM: 17,6k
+  (132 s) → 66k (376 s), ~200/s (35× menos); o resto é variação real (`Width`, `FirstElement`,
+  `NumElements` dos buffers de anel): teto só depois de horas.
+- **Decisão:** `VICTORY_SHAPE_NORM=1` ligado por padrão no `play-5070.ps1` (código: desligado).
+- **Passo 2 concluído.** Próximo: passo 3 (refreshes no-op na `victory-submit`, 7.770/9.292 por frame).
+  Ideia restante p/ shapes: se precisar limite de verdade, o `d13` (desc[15], campo do console)
+  também varia (263–1.656 valores) — não investigado.
+
 ## Repositório público na conta SantosFktt (2026-11-27)
 
 - O projeto passou a ser publicado só em **github.com/SantosFktt/VIctory-RTX5070** (fork de

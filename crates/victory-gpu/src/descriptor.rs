@@ -1257,6 +1257,56 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// placed views kept, and the views named whole in their records since the
 /// start: constant buffer views, views of placed memory.
 #[cfg(all(windows, feature = "diagnostics"))]
+/// Which words of the newest shapes of placed views differ, for the memory
+/// line (`VICTORY_SHAPE_SPREAD=1`, off by default): over the last 200,000
+/// shapes, per word (`u` the unordered flag, `r0..r13` the resource
+/// description, `d0..d13` the view's words without its address), the number
+/// of distinct values where there are more than 8, with the newest value;
+/// and how many buffer shapes (`r0 == 1`) there are. A shape is meant to be
+/// as many as the title has kinds of views; a word with as many values as
+/// shapes is what makes them grow.
+pub(crate) fn shape_spread() -> Option<String> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHAPE_SPREAD").is_some_and(|v| v == "1")) {
+        return None;
+    }
+    // Once a minute (the memory line comes every 5 s), on a copy taken
+    // under the lock so new shapes are not held up while it is counted.
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(12) {
+        return None;
+    }
+    let shapes: Vec<Shape> = {
+        let views = views_read();
+        views.shapes[views.shapes.len().saturating_sub(200_000)..].to_vec()
+    };
+    let shapes = &shapes[..];
+    let buffers = shapes.iter().filter(|(_, r, _)| r[0] == 1).count();
+    let mut sets: Vec<std::collections::HashSet<u32>> = vec![std::collections::HashSet::new(); 29];
+    for (unordered, resource, rest) in shapes {
+        sets[0].insert(u32::from(*unordered));
+        for k in 0..14 {
+            sets[1 + k].insert(resource[k]);
+            sets[15 + k].insert(rest[k]);
+        }
+    }
+    let newest = shapes.last();
+    let mut text = format!("shapes: {} looked at, {buffers} of buffers;", shapes.len());
+    for (k, set) in sets.iter().enumerate() {
+        if set.len() <= 8 {
+            continue;
+        }
+        let (name, value) = match (k, newest) {
+            (0, _) => ("u".to_string(), 0),
+            (1..=14, Some((_, r, _))) => (format!("r{}", k - 1), r[k - 1]),
+            (_, Some((_, _, d))) => (format!("d{}", k - 15), d[k - 15]),
+            _ => (String::new(), 0),
+        };
+        text.push_str(&format!(" {name} {} (newest {value:#x});", set.len()));
+    }
+    Some(text)
+}
+
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = views_read();
@@ -1520,7 +1570,10 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
+        if shape_norm() {
+            without_padding(false, &mut resource, &mut desc);
+        }
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1531,8 +1584,47 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
+        if shape_norm() {
+            without_padding(true, &mut resource, &mut desc);
+        }
         record(handle, View::Placed(true, resource, desc));
+    }
+}
+
+/// Whether the padding of a placed view's structures is made 0 when it is
+/// recorded ([`without_padding`]). Off by default; `VICTORY_SHAPE_NORM=1`.
+fn shape_norm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHAPE_NORM").is_some_and(|v| v == "1"))
+}
+
+/// Makes 0 the words of a placed view's structures that are padding, which
+/// the title leaves as whatever its stack held: a shape ([`Views`]) is
+/// meant to be one per kind of view, but with these words in it nearly
+/// every view was a new one (2.5 to 3.2 million shapes kept, 460 MB, and
+/// growing toward the 4 million there are numbers for; measured with
+/// `VICTORY_SHAPE_SPREAD`: thousands of values in each of these words over
+/// 200,000 shapes, 2026-11-27). Nothing reads them: they are holes in
+/// `D3D12_RESOURCE_DESC` (word 1, before the 8-byte `Alignment`, and word
+/// 13, after `Flags` up to the struct's 8-byte size), in
+/// `D3D12_SHADER_RESOURCE_VIEW_DESC` (word 3, before the 8-byte union) and
+/// after a buffer view's `Flags` in either view's union (word 9).
+/// Buffers only (99.8 % of the shapes): with textures' words made 0 too, a
+/// shirt's texture came out in coloured blocks (run-20261127-152115), so the
+/// console keeps something of its own there for textures.
+fn without_padding(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16]) {
+    const BUFFER: u32 = 1;
+    if resource[0] != BUFFER {
+        return;
+    }
+    resource[1] = 0;
+    resource[13] = 0;
+    if !unordered {
+        desc[3] = 0;
+    }
+    if desc[1] == BUFFER {
+        desc[9] = 0;
     }
 }
 
@@ -1983,6 +2075,34 @@ mod tests {
         assert_ne!(constant_words(0x1000, 256), constant_words(0x1000, 512));
         assert_ne!(constant_words(0x1000, 256), constant_words(0x1100, 256));
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
+    }
+
+    /// Placed views that differ only in their structures' padding are one
+    /// shape once the padding is made 0 (`VICTORY_SHAPE_NORM`), and keep
+    /// every word that is not padding.
+    #[test]
+    fn padding_is_no_part_of_a_shape() {
+        let resource: [u32; 14] = [1, 0x3897_c98a, 0, 0, 0x31c0, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0x7ffd];
+        let srv: [u32; 16] = [0x27, 1, 0x1688, 0xbebe_66f5, 4, 0, 0xc6e, 0, 1, 0x3e57_f583, 0x40_0000, 0x1, 0, 0, 0, 0];
+        let (mut r, mut d) = (resource, srv);
+        without_padding(false, &mut r, &mut d);
+        assert_eq!((r[1], r[13], d[3], d[9]), (0, 0, 0, 0));
+        assert_eq!((r[4], d[4], d[6], d[8], d[10], d[11]), (0x31c0, 4, 0xc6e, 1, 0x40_0000, 1));
+        let (mut r2, mut d2) = (resource, srv);
+        (r2[1], r2[13], d2[3], d2[9]) = (7, 8, 9, 10);
+        without_padding(false, &mut r2, &mut d2);
+        assert_eq!(shape_of(false, &r, &d).0, shape_of(false, &r2, &d2).0);
+        // Unordered access: word 3 is the high half of FirstElement.
+        let (mut r, mut d) = (resource, srv);
+        without_padding(true, &mut r, &mut d);
+        assert_eq!((d[3], d[9]), (0xbebe_66f5, 0));
+        // A texture's words stay as the title wrote them, padding or not.
+        let mut texture = srv;
+        texture[1] = 4;
+        let mut r = resource;
+        r[0] = 3;
+        without_padding(false, &mut r, &mut texture);
+        assert_eq!((r[1], r[13], texture[3], texture[9]), (0x3897_c98a, 0x7ffd, 0xbebe_66f5, 0x3e57_f583));
     }
 
     /// The leak of run 65: a title that writes constant buffer views and

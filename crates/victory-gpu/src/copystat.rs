@@ -1284,6 +1284,9 @@ fn log_memory() {
         mb(kept[6]),
         big_blocks(),
     );
+    if let Some(spread) = crate::descriptor::shape_spread() {
+        tracing::info!("memory, shapes of placed views: {spread}");
+    }
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.

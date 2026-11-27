@@ -176,6 +176,10 @@ $tuned.VICTORY_BOOK = '0'; $tuned.VICTORY_MEMORY_MAP = '0'; $tuned.VICTORY_D3D12
 # display the 1920x1080 picture goes to a 1813x1020 window once, not to 1450x816 then stretched back
 # up by Windows. -Env 'VICTORY_DPI_AWARE=0' is the old way.
 $tuned.VICTORY_DPI_AWARE = '1'
+# Placed buffer views' padding words made 0 (descriptor.rs without_padding): shapes of placed views
+# 7,500/s up to the 4,194,304 limit at ~14 min (then every view is a table entry) -> ~200/s, 66k at
+# 6 min, the 464 MB block gone (runs 20261127-145100 / -153217). -Env 'VICTORY_SHAPE_NORM=0' is the old way.
+$tuned.VICTORY_SHAPE_NORM = '1'
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 # Every run's log kept in logs\, for measuring (crates\victory-core\src\logging.rs).
 $logs = Join-Path $PSScriptRoot '..\logs'
