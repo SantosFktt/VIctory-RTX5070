@@ -166,6 +166,16 @@ if ($Dlss) {
     $tuned.VICTORY_OWN_UPSCALER = '0'
     if ($DlssDir) { $tuned.VICTORY_DLSS_DIR = $DlssDir }
 }
+# Diagnostics this card does not use (2026-11-27): the book of card memory (book.rs) decodes AMD
+# descriptors only and was kept because DRED=light was on; the memory map line walks the whole
+# address space; DRED=faults still keeps a removed device's faulting address, at next to no cost.
+# -Env 'VICTORY_BOOK=1;VICTORY_MEMORY_MAP=1;VICTORY_D3D12_DRED=light' is the old way.
+$tuned.VICTORY_BOOK = '0'; $tuned.VICTORY_MEMORY_MAP = '0'; $tuned.VICTORY_D3D12_DRED = 'faults'
+# With these three: 1.0-1.4 GB less private memory at the same time into the run (run-20261127-145100
+# against -144058). The window in the screen's own pixels (lifecycle.rs dpi_aware): on the 125 %
+# display the 1920x1080 picture goes to a 1813x1020 window once, not to 1450x816 then stretched back
+# up by Windows. -Env 'VICTORY_DPI_AWARE=0' is the old way.
+$tuned.VICTORY_DPI_AWARE = '1'
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 # Every run's log kept in logs\, for measuring (crates\victory-core\src\logging.rs).
 $logs = Join-Path $PSScriptRoot '..\logs'

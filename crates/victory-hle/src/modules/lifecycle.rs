@@ -154,6 +154,7 @@ pub extern "system" fn CreateWindowExA(
 /// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
 /// limit without changing the title's render targets.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    dpi_aware();
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -168,6 +169,28 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
+}
+
+/// Whether the process draws its windows in the screen's own pixels
+/// (`VICTORY_DPI_AWARE=1`, per-monitor v2), set once before the title's
+/// first window. Without it, on a screen scaled to 125 % the work area is
+/// 1536 pixels wide to us: the title's 1920x1080 window is fitted into
+/// 1450x816 and Windows stretches that bitmap back up, two resamplings of
+/// every frame. With it the window is fitted in real pixels and nothing
+/// is stretched by Windows. Off by default.
+fn dpi_aware() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("VICTORY_DPI_AWARE").is_none_or(|v| v != "1") {
+            return;
+        }
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        // SAFETY: a process-wide setting, made before the title's first window.
+        let ok = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        tracing::info!(ok = ok != 0, "the process is aware of the screen's scale (VICTORY_DPI_AWARE=1)");
+    });
 }
 
 fn parse_window_limit(value: &str) -> Option<(i32, i32)> {

@@ -8,7 +8,61 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-11-27 18:00.
+Última atualização: 2026-11-27 (revisão do plano do Antigravity).
+
+## Plano do Antigravity (5 fases) — revisado contra o código e o log (2026-11-27)
+
+O usuário trouxe um plano de outra IA (RAM, VRAM, CPU em ação, imagem). Conferido no código e em
+`logs\run-20261127-135822.log` (Series S + DLSS, ~1 h). **Nada foi mudado ainda.** Veredito por item:
+
+- **Confere e vale fazer:**
+  - Fase 0: chaves `VICTORY_BOOK`, `VICTORY_MEMORY_MAP`, `VICTORY_RIPE_BLOCKS` (padrão 12, `pool.rs:106`),
+    `VICTORY_WINDOW_KB`/`_TAILS` (`shadow.rs:5561`) existem. O livro (`book.rs`) liga sozinho porque o
+    `play.ps1` põe `VICTORY_D3D12_DRED=light`, e só decodifica descritores AMD: na RTX 5070 só gasta.
+    Melhor que `DRED=0`: `DRED=faults` (quase sem custo, ainda guarda o endereço de um device lost).
+  - 1A `VIEWS.shapes` (`descriptor.rs:1041`, `shape_of` em :1132): o comentário diz que é limitado, mas
+    o log mostra **2.383.888 → 2.490.366 em 15 s** e crescendo; o teto é `SHAPES = 2^22` (4,19 M), depois
+    vira entrada da tabela. Bloco de 464 MB em "our own blocks" não muda. Vazamento real.
+    Falta descobrir qual palavra de `resource: [u32;14]` / `desc` varia (provavelmente um endereço).
+  - 1B preludes: log diz 3.377 listas, 2.948 preludes, "private bytes grew 4163 MB while lists were made".
+  - Fase 3.1 (refresh no-op): 7.770 de 9.292 refreshes/frame sem nada a copiar (14,6 ms) — é a maior
+    alavanca para o fps em ação. `VICTORY_WATCH_FAST` já fez parte (`FlatWritten`).
+  - 4.1 DPI: não há `SetProcessDpiAwareness*` em lugar nenhum; janela 1450x816 no display a 125 %. Barato.
+  - 4.5 os 29 "pipeline creation method that is not implemented" (330–470 draws/frame perdidos).
+- **Duvidoso / depois:** 1C `mimalloc` (troca o `VICTORY_ALLOC_CACHE`, que foi ganho grande medido; só
+  como feature com A/B); `VICTORY_SKIP_PIPELINES` no release (útil, mas o release perde todos os
+  diagnósticos); pool `REST=2500`/`SPARE_KEPT=64` (`pool.rs:34-81`: o 64 só vale abaixo de 85 % do budget);
+  buffer pool 2.4 (`VICTORY_BETWEEN_POOL` já deu ruído); `SUBMIT_PIPE` e DLSS Frame Gen (projetos grandes).
+- **Ação do usuário (admin + reinício):** paginação fixa 32–48 GB (destrava `VICTORY_RESIDENCY=1`).
+
+**Ordem proposta:** (1) Fase 0 barata (`BOOK=0`, `MEMORY_MAP=0`, `DRED=faults`) + DPI, uma rodada A/B;
+(2) 1A shapes; (3) 3.1 refresh epoch; (4) 1B pool de preludes; (5) 4.5 pipelines faltando.
+Usuário aprovou a ordem ("Sim, começa").
+
+### Passo 1 em andamento: Fase 0 + DPI
+- Feito no código: `VICTORY_DPI_AWARE=1` (desligado por padrão) em
+  `crates\victory-hle\src\modules\lifecycle.rs` `dpi_aware()`, chamado no início de `fit()` (antes da
+  1ª janela do jogo e do `SPI_GETWORKAREA`); feature `Win32_UI_HiDpi` no `victory-hle\Cargo.toml`.
+  Log: "the process is aware of the screen's scale". A janela do jogo é criada pela HLE (não pelo
+  `host.rs make_window`, que só serve quando o jogo não tem janela).
+- Feito no launcher: `play-5070.ps1` liga `VICTORY_BOOK=0`, `VICTORY_MEMORY_MAP=0`,
+  `VICTORY_D3D12_DRED=faults` (volta: `-Env 'VICTORY_BOOK=1;VICTORY_MEMORY_MAP=1;VICTORY_D3D12_DRED=light'`).
+- Feito: build `diag-zen5` ok (185 s); `cargo test -p victory-hle lifecycle`: 11 ok.
+- **Resultado (Series S 720p padrão, `diag-zen5`):**
+  - Base `run-20261127-144058.log` (`BOOK=1;MEMORY_MAP=1;DRED=light`): 28,7 fps / 35,1 ms, 4.214 draws;
+    privada máx. 29,4 GB e só **342–363 MB de commit livre** no fim; shapes 3,22 M em ~10 min.
+  - Nova `run-20261127-145100.log` (padrões novos + `DPI_AWARE=1`): 31,2 fps / 32,4 ms, mas a cena
+    mudou (3.707 draws médios, terminou em ~5,6k): **fps não comparável**.
+  - Memória privada no mesmo tempo de jogo: 300 s 27.171 → 26.121 MB; 360 s 27.864 → 26.508 MB
+    (**−1,0 a −1,4 GB**).
+  - DPI: "title window fitted ... to=(1813, 1020)" em vez de (1450, 816). Print ok (cutscene do barco),
+    sem artefatos. `scripts\shot.ps1` ainda não sabe da escala: corta o print à direita (só a captura).
+  - **Decisão:** `VICTORY_DPI_AWARE=1` também ligado por padrão no `play-5070.ps1`.
+  - Ideia seguinte para nitidez 1:1 de verdade: janela sem borda cobrindo o monitor inteiro
+    (a área de trabalho tira a barra de tarefas, por isso 1813x1020 e não 1920x1080).
+- **Passo 1 concluído.** Próximo: passo 2 (shapes). Pista: em buffers (`resource[0]==1`) o `Width`
+  (palavras 4–5 do `resource`) e `FirstElement`/`NumElements` do `desc` mudam a cada buffer de anel do
+  jogo, então zerar não serve; precisa de dado (contar valores distintos por palavra) antes de mudar.
 
 ## Repositório público na conta SantosFktt (2026-11-27)
 
