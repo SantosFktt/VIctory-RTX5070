@@ -263,6 +263,15 @@ Usuário aprovou a ordem ("Sim, começa").
   malha da água** mostrando o fundo. Próximo: captura (`VICTORY_CAPTURE`) na cena do barco e seguir
   `water_tessellation`/`water_micro_geom_renderer` (`CS_CullWaterPatches*` sai "without skips", exato).
   `VICTORY_WAVE_WIDE_FOR` fica no código, desligado por padrão.
+- Captura na cena do barco (`cap2`, `VICTORY_CAPTURE_WORLD_ALSO=3300,3700,4100`, frames 11006/11406 com
+  as faixas): a malha da água é feita numa lista só: `water_micro_geom_renderer:CS_ClearWaterPatches` →
+  `CS_GenerateWaterPatchWritingJobs_WithLODStitching` (304 grupos) → `CS_ExecuteWaterPatchWritingJobs_*`
+  (indireto) → `CS_ClearWaterPatches` → `CS_CullWaterPatchesUsingCalmingInfo` (indireto) → draw indireto
+  `VS_RasterizeWaterIndirectHW_WithLODStitching + PS_RasterizeWaterIndirectHW_DepthOffset`; depois
+  `VS_WaterResolveTiled + PS_ResolveWaterSurface`. **`VICTORY_INDIRECT_BATCH=1` não tira as faixas**
+  (`run-20261127-204524`). Ainda a testar: `INDIRECT_BATCH=0;INDIRECT_WINDOW=0`; trocar o resultado do
+  `CullWaterPatches` (sem cull) para ver se os buracos são remendos cortados; ver se são buracos mesmo
+  (fundo) ou tiles do `PS_ResolveWaterSurface`.
 - `VICTORY_AMBIENT_MISS=2` **ligado por padrão no `play-5070.ps1`**.
 - Visto de passagem: com `LDS_LOOSE=0` (retradução do cache) a camisa havaiana saiu em blocos
   arco-íris (o mesmo de antes, linha ~83), nas outras rodadas não. Streaming/textura, não mexido.
