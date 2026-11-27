@@ -139,6 +139,11 @@ if ($true) {
     # at 0.0-0.5 ms/frame cost on RTX 5070 (verified in run-20261127-105444.log, 25.5-26 fps).
     # Override with -Env 'VICTORY_TEXTURE_NO_WAIT=1' if needed.
     $tuned.VICTORY_TEXTURE_NO_WAIT = '0'
+    # 8 console wave64 compute programs (water volumetrics/underwater, alpha prefilter, particle
+    # visibility, triangle clip) came out WaveSize(64), which the 32-lane RTX 5070 refuses
+    # (0x80070057 at the pipeline): split into two 32-lane waves anyway, approximate, only for
+    # programs that translate no other way. Off: -Env 'VICTORY_WAVE_LDS_LOOSE=0'.
+    $tuned.VICTORY_WAVE_LDS_LOOSE = '1'
 }
 # Copies of title buffers from 64 KiB up in the card's memory (default 1 MiB): the prison,
 # ~4.4k draws, 18-19 fps -> 25-26 fps, picture right (runs 20261126-1704/1712).

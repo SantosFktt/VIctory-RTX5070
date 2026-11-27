@@ -8,7 +8,37 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-11-27 10:45.
+Última atualização: 2026-11-27 13:40.
+
+## Compute wave64 recusados pela RTX 5070 (`0x80070057`) — corrigido offline (2026-11-27)
+
+- **Causa confirmada:** os 8 compute recusados no jogo saíam com `WaveSize=64` (visto com
+  `dxc -dumpbin`), que a NVIDIA (waves de 32) recusa no `CreateComputePipelineState`. Motivo
+  comum (`VICTORY_WAVE_WHY=1`): "LDS in a group over 32, an LDS read and write in one
+  lane-branch region" — nenhuma forma exata de dividir em 2 waves de 32 servia.
+- **Porte Belobug (`lds_flag_region`/`VICTORY_LDS_FLAGS`, `partial_active`, `lane_uniform`,
+  `with_mask_ops_on_numbers`/`MASK_ELSEWHERE`, `VICTORY_WAVE_DEEP_SKIPS`, `TRANSLATOR_VERSION`
+  no cache)** aplicado no working tree, preservando `VICTORY_NAN_SCRUB`, `VICTORY_BVH_MISS`,
+  `half_views`, `VICTORY_PORT_CBV`. Sozinho resolveu 1 de 8 (`sr_tracing:CS_Tiling_Generate_Opaque`).
+- **Novo `VICTORY_WAVE_LDS_LOOSE=1` (LOCAL, ligado no `play-5070.ps1`)**: último recurso só para
+  programas que ainda ficariam com 64 lanes num host de 32: divide em 2 waves de 32 mesmo assim
+  (`lower::with_loose_lds` em `lds_meetings`), e em modo "local waves" cada meia-wave calcula sozinha
+  a soma f64 (`active_f64_sum`) e o "alguma lane tem o bit" (`scc_some`). APROXIMADO: dentro do
+  trecho, uma leitura de LDS pode perder a escrita da outra meia-wave.
+- **Reprodução offline** (sem abrir o jogo, ~1 s):
+  `VICTORY_HOST_WAVE=32 VICTORY_NAN_SCRUB=1 VICTORY_BVH_MISS=1 VICTORY_WAVE_LDS_LOOSE=1 VICTORY_WAVE_WHY=1 VICTORY_TRANSLATE_ONLY=<hashes> target\diag-zen5\victory.exe translate <game>\shaders.rpf --validate --pipelines --list --jobs 1`
+  (sem `VICTORY_HOST_WAVE=32` o tradutor offline não sabe que o host é de 32 lanes).
+- **Resultado offline:** 8/8 pipelines criados (água `CS_TransmissionVolumetrics_Tiled`,
+  `_Tiled_LocalLights`, `...Submerged` debaixo d'água; reflexo `sr_tracing`; `alphaResolve`;
+  `GpuParticleUpdate:CS_Visibility`; 2× `vfx_triangleClip`). Corpus inteiro (25.689 programas,
+  `LOOSE=0` × `=1`): **exatamente 28 mudaram, todos antes recusados**; compute pipelines
+  2.648 → 2.676; resta 1 recusa (`weatherParticle:CS_BeginUpdate`, E_OUTOFMEMORY, já existia).
+- **Riscos:** `vfx_triangleClip:CS_CollectTriangles_Meshlets` fica com 32.900 B de groupshared
+  (validador reclama de >32.768; o driver aceitou). Se a aproximação errar num laço, o teto de
+  1M iterações (`LOOP_LIMIT`) evita trava mas pode deixar o dispatch caro.
+- **Pendente:** teste visual no jogo (água/debaixo d'água/reflexos), conferir no log que
+  "host pipeline refused" sumiu e o custo em ms/frame. O cache de shaders vai retraduzir tudo
+  na 1ª execução (chave nova).
 
 ## DLSS 4 Super Resolution + anti-stutter de shaders (2026-11-27)
 

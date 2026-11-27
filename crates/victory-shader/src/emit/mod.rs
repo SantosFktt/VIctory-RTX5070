@@ -407,10 +407,18 @@ pub struct UserData {
 /// with that on for every program, 8,551 pixel programs of the title that
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
+///
+/// A program refused at a lane mask with lanes elsewhere read as data is
+/// translated once more with mask operations on numbers read as the
+/// numbers they compute (`lower::with_mask_ops_on_numbers`), and only such
+/// a program (ported from Belobug/VIctory-Belobug-AMD).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
+        }
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            lower::with_mask_ops_on_numbers(|| translate_plain(container))
         }
         other => other,
     }
@@ -456,6 +464,9 @@ pub fn emit(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
+    // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
+    // on its own)
+    let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -466,9 +477,6 @@ pub fn emit(
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
-    // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
-    // on its own)
-    let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
         let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
@@ -605,6 +613,38 @@ pub fn emit(
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
+                }
+            }
+        }
+        // LOCAL (RTX 5070), `VICTORY_WAVE_LDS_LOOSE=1`: still 64 lanes, which a 32-lane host
+        // refuses outright (`WaveSize(64)`, E_INVALIDARG at the pipeline): the same forms
+        // once more with LDS read and written inside a lane-branch region taken as two host
+        // waves anyway ([`lower::with_loose_lds`], approximate), rather than not at all.
+        if lower::wave_lds_loose() {
+            let bases: Vec<(&str, &ir::Program, &structure::Structured, &io::Io, &resource::Resources)> = forms
+                .iter()
+                .filter_map(|(name, f)| f.as_ref().map(|(p, st, io, res)| (*name, p, st, io, res)))
+                .chain(std::iter::once(("as it is", p, st, io, res)))
+                .collect();
+            let tries: [(&str, u8); 3] = [("", 0), ("local waves, ", 1), ("local waves any mask, ", 2)];
+            for (kind, how) in tries {
+                if how > 0 && (!local_on || exact_only) {
+                    break;
+                }
+                for &(name, p, st, io, res) in &bases {
+                    let run = || emit_program(c, native, p, st, io, res);
+                    let again = lower::with_loose_lds(|| match how {
+                        0 => run(),
+                        1 => lower::with_local_waves(run),
+                        _ => lower::with_local_waves_any(run),
+                    });
+                    report(&format!("loose LDS (APPROXIMATE), {kind}{name}"), &again);
+                    if done(&again) {
+                        if why {
+                            eprintln!("WAVE64-LOOSE-LDS {kind}{name}");
+                        }
+                        return again.map(|(shader, _)| shader);
+                    }
                 }
             }
         }

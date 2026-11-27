@@ -24,6 +24,11 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
+/// The translator's version: translations are keyed by this so a change that
+/// affects the output only invalidates the shaders it touches, not the whole
+/// cache. Bump when a change would make an old translation incorrect.
+pub const TRANSLATOR_VERSION: u32 = 2;
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]
