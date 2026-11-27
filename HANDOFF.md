@@ -309,7 +309,10 @@ Entrar no gameplay com a tela bloqueada: `-Env 'VICTORY_KEYS=60:Enter,75:Enter,9
 - **`VICTORY_WIDE_BATCH=1` + padrão `play-5070.ps1` promovido para 720p (GANHO):**
   - `VICTORY_WIDE_BATCH`: espelho atômico `KEPT` de `Journal::kept` pulando a alocação/ordenação desperdiçada de ~10.000 faixas em `ask_ahead` e o `journal_mut()` em `ask_ahead_done` quando `ask_once` já está ativo + `wide_each` em blocos de 32 spans compartilhando 1 `JOURNAL.read()` por bloco em `refresh_front`/`flush_all`.
   - A/B mesma sessão em 720p (`run-20261127-041052.log`, 4 ciclos, prisão ~4,33–4,47k draws): `lists_steps` caiu em **4 de 4 ciclos** (−0,19 a −0,47 ms; ex. 11,94 → 11,47 ms e 11,90 → 11,53 ms); P17 bateu **33,8 ms média / 33,4 ms mediana (29,9 fps)** em 4.328 draws. Print `victory-ab9-720p.png` (29 fps / 34,7 ms, 4.418 draws, 720p limpo).
-  - `scripts\play-5070.ps1` agora usa **720p (`0.6667`, +78% pixels)** por padrão no Series S (`-Resolution 540` volta para 540p), rodando mais rápido (**~29–30 fps / 33,8–34,4 ms**) e muito mais nítido que a linha de base 540p (~28 fps / 35,4 ms).
+  - `scripts\play-5070.ps1` agora usa **720p (`0.6667`, +78% pixels)** por padrão no Series S (`-Resolution 540` volta para 540p), rodando mais rápido e muito mais nítido que a linha de base 540p (~28 fps / 35,4 ms).
+  - **Verificação final (`64955b9`, prisão ~4,42k draws, média das últimas 25 linhas estáveis):**
+    - **720p padrão (`run-20261127-041859.log`)**: **29,08 fps (34,39 ms, mediana 34,40 ms)**, submit **31,4 ms**, GPU 83%, 4.426 draws (`victory-final-720p.png`, limpo e nítido).
+    - **540p (`-Resolution 540`, `run-20261127-042446.log`)**: **29,96 fps (33,38 ms, mediana 33,30 ms — travado no teto de 30 fps!)**, submit **27,2 ms (−6,0 ms vs linha de base!)**, GPU 72%, 4.415 draws (`victory-final-540p.png`, limpo).
 
 ## Ideias / próximos passos (em ordem)
 
