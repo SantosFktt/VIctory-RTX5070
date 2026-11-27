@@ -135,6 +135,10 @@ if ($true) {
     # to 10000 ms; VICTORY_SCREEN_WAIT_MS stays 10000 for one-off screen/lighting passes). Override
     # with -Env 'VICTORY_PIPELINE_WAIT_MS=10000' if needed.
     $tuned.VICTORY_PIPELINE_WAIT_MS = '8'
+    # Fixes rainbow skin on NPCs (arms/faces) when texture refreshes race memory remapping,
+    # at 0.0-0.5 ms/frame cost on RTX 5070 (verified in run-20261127-105444.log, 25.5-26 fps).
+    # Override with -Env 'VICTORY_TEXTURE_NO_WAIT=1' if needed.
+    $tuned.VICTORY_TEXTURE_NO_WAIT = '0'
 }
 # Copies of title buffers from 64 KiB up in the card's memory (default 1 MiB): the prison,
 # ~4.4k draws, 18-19 fps -> 25-26 fps, picture right (runs 20261126-1704/1712).
