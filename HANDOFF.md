@@ -159,6 +159,25 @@ Usuário aprovou a ordem ("Sim, começa").
   (mediana 30,4) em 4,1k draws (base 28,7 em 4,2k): sem perda. **Ligado por padrão** no `play-5070.ps1`
   (volta: `-Env 'VICTORY_WINDOW_FULL=0'`). Fechar: Alt+F4 ou barra de tarefas.
 
+### CPU: pouso (copying back) — em andamento
+- Guards (re-proteger blocos): não mexido — já estudado antes (`GUARD_REST` 3 ms nasceu disso; A/B deu ruído).
+- Linha de fps no barco: frame ≈ preparing (~20 ms) + **copying back ~10 ms** (caminho crítico).
+  Linha "landing per frame": "merging what was fetched" ~4–5,6 ms de parede (~18 ms nas 4 threads),
+  `safecopy::merge` (asm `victory_safe_merge`, compara 32 B e grava só os dwords que mudaram).
+- Métrica robusta à cena: ms de merge por MB pousado (script `landstats.ps1` no scratchpad).
+  Base 4 threads (`172307`, `161742`, `155928`): **0,155–0,158 ms/MB**; copying back 9,9–10,5 ms.
+- **Medido — sem ganho, fica 4:** `LAND_THREADS=6` (`run-20261127-173152`) 0,154 ms/MB, 31,0 ms/frame;
+  `=8` (`-173917`) 0,146 ms/MB, 31,0 ms/frame; base 4 threads 0,155–0,158, 30,5–32,6 ms. O merge quase
+  não escala com threads (limite de memória/latência/aberturas de guard, não de núcleos).
+- **Achado mais importante:** na cutscene do barco (cena do `measure.ps1`) a linha "the card's clock"
+  diz **placa ~98% ocupada** ("nothing of ours queued 0,9 ms") e a thread do pouso fica ~17 ms/frame
+  ociosa esperando a placa: **ali o limite é a GPU**, não a CPU. O pouso roda ao lado do envio (não soma
+  no frame). Em ação (relato do usuário, 4,5–6,3k draws) o limite é a CPU (`victory-submit` ~40 ms):
+  medir ação exige o usuário jogando; a cena automática não serve para isso.
+- Próximas ideias: (a) GPU no barco: ligar `VICTORY_GPU_TIMING` para ver quanto da placa é trabalho
+  nosso (comparações/cópias na placa) e não do jogo; (b) CPU em ação: sessão com o usuário jogando +
+  `VICTORY_REFRESH_SPLIT=1`.
+
 ## Resumo do plano do Antigravity (fechado em 27/11)
 - Fase 0 + DPI: **feito** (−1,0 a −1,4 GB privada, janela 1813x1020). Commit 42da124.
 - 1A shapes: **feito** (vazamento parou; teto não é mais atingido). Commit 4123627.
