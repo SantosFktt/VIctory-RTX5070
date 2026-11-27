@@ -1222,7 +1222,15 @@ const BATCHES: u32 = 8;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Replaced by a fresh one when the list has stayed far below its
+    /// biggest recording for a while ([`allocator_trim`]).
+    allocator: Mutex<ID3D12CommandAllocator>,
+    /// Commands recorded since the last reset, the most a recording had,
+    /// and how many resets in a row stayed far below it
+    /// ([`allocator_trim`]).
+    ops: std::sync::atomic::AtomicU32,
+    peak_ops: std::sync::atomic::AtomicU32,
+    light_resets: std::sync::atomic::AtomicU32,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1279,6 +1287,47 @@ pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
 }
+
+/// Command allocators keep the most memory a list's recording ever took
+/// (NVIDIA: 32 and 64 MB write-combined blocks, 8.3 GB of them in
+/// run-20261127-144058), long after the list records far less.
+/// `VICTORY_ALLOCATOR_TRIM=1` (off by default): a list that once recorded
+/// at least 2,048 commands, and then 32 times in a row less than an eighth
+/// of its most, gets a fresh allocator at its reset.
+/// `VICTORY_ALLOCATOR_TRIM=<least>,<resets>` sets the two numbers.
+fn allocator_trim() -> Option<(u32, u32)> {
+    static ON: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("VICTORY_ALLOCATOR_TRIM").ok()?;
+        let v = v.trim();
+        if v.is_empty() || v == "0" {
+            return None;
+        }
+        if v == "1" {
+            return Some((2048, 32));
+        }
+        let (a, b) = v.split_once(',')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    })
+}
+
+/// One reset of [`allocator_trim`]: from the commands of the recording
+/// that ends, the list's most so far and its light resets in a row, the
+/// new most, the new count, and whether the allocator is replaced (then
+/// the most starts again from this recording).
+fn trim_step(ops: u32, peak: u32, light: u32, (least, resets): (u32, u32)) -> (u32, u32, bool) {
+    let peak = peak.max(ops);
+    if peak < least || ops.saturating_mul(8) >= peak {
+        return (peak, 0, false);
+    }
+    if light + 1 < resets {
+        return (peak, light + 1, false);
+    }
+    (ops, 0, true)
+}
+
+/// Host lists given a fresh allocator so far ([`allocator_trim`]).
+static TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
@@ -4173,7 +4222,10 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: Mutex::new(allocator),
+                ops: std::sync::atomic::AtomicU32::new(0),
+                peak_ops: std::sync::atomic::AtomicU32::new(0),
+                light_resets: std::sync::atomic::AtomicU32::new(0),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -6401,17 +6453,52 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+        if allocator_trim().is_some() && self.trim_due()
+            && let Some(fresh) = host().and_then(|h| {
+                // SAFETY: plain object creation.
+                unsafe { h.device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT) }.ok()
+            })
+        {
+            // Nothing of the list runs any more: the old allocator and the
+            // memory it grew to go with it.
+            *allocator = fresh;
+            let n = TRIMMED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(n, "host lists given a fresh command allocator so far (VICTORY_ALLOCATOR_TRIM)");
+            }
+        }
         // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
+        let reset = unsafe { allocator.Reset().and_then(|()| self.list.Reset(&*allocator, None)) };
+        drop(allocator);
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// A draw, dispatch or other command recorded ([`allocator_trim`]).
+    pub(crate) fn count_op(&self) {
+        if allocator_trim().is_some() {
+            self.ops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// At a reset: whether the list's allocator is to be replaced
+    /// ([`allocator_trim`]), and the counts for the next recording.
+    fn trim_due(&self) -> bool {
+        let Some(limits) = allocator_trim() else { return false };
+        let ops = self.ops.swap(0, Ordering::Relaxed);
+        let (peak, light, due) = trim_step(
+            ops,
+            self.peak_ops.load(Ordering::Relaxed),
+            self.light_resets.load(Ordering::Relaxed),
+            limits,
+        );
+        self.peak_ops.store(peak, Ordering::Relaxed);
+        self.light_resets.store(light, Ordering::Relaxed);
+        due
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -7675,6 +7762,11 @@ fn split_line(frames: f64) {
         tracing::info!(
             "refreshes split per frame (VICTORY_REFRESH_SPLIT): {:.2} ms gathering spans, {:.2} ms (threads' sum) looking for              anything new, {:.2} ms (threads' sum) refreshing",
             r[0], r[1], r[2]
+        );
+        let u: Vec<f64> = crate::shadow::UPDATE_NS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "inside the refreshes per frame (threads' sums): {:.2} ms asking the write watch, {:.2} ms walking pages for what              is stale, {:.2} ms taking {:.1} MB of stale runs, {:.2} ms copying {:.1} MB of unwatched ranges whole",
+            u[0] / 1e6, u[1] / 1e6, u[2] / 1e6, u[4] / 1e6, u[3] / 1e6, u[5] / 1e6
         );
     }
     tracing::info!(
@@ -10816,6 +10908,41 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+}
+
+#[cfg(test)]
+mod allocator_trim_tests {
+    use super::trim_step;
+
+    /// A list that recorded much once and little since gets a fresh
+    /// allocator after the resets asked for, then counts from its new size;
+    /// small lists and lists that stay busy never do.
+    #[test]
+    fn only_lists_long_far_below_their_most_are_trimmed() {
+        let limits = (2048, 4);
+        // Small lists: never.
+        let (mut peak, mut light) = (0, 0);
+        for _ in 0..100 {
+            let (p, l, due) = trim_step(100, peak, light, limits);
+            assert!(!due);
+            (peak, light) = (p, l);
+        }
+        // Once 10,000 commands, then 500 (under an eighth): the 4th light reset trims.
+        let (p, l, due) = trim_step(10_000, 0, 0, limits);
+        assert!(!due);
+        (peak, light) = (p, l);
+        for n in 1..=4 {
+            let (p, l, due) = trim_step(500, peak, light, limits);
+            assert_eq!(due, n == 4, "reset {n}");
+            (peak, light) = (p, l);
+        }
+        assert_eq!((peak, light), (500, 0));
+        // A busy recording in between starts the count again.
+        let (p, l, due) = trim_step(5_000, 10_000, 3, limits);
+        assert_eq!((p, l, due), (10_000, 0, false));
+        let (p, l, due) = trim_step(500, p, l, limits);
+        assert_eq!((p, l, due), (10_000, 1, false));
     }
 }
 

@@ -113,6 +113,53 @@ Usuário aprovou a ordem ("Sim, começa").
   watch/`kernel_written`, `copy_stale`, `refresh_check`, locks `copied`/`pending`). Para atacar precisa
   de perfil (`VICTORY_PROFILE` em janela curta; risco de crash do perfilador) ou de mais sondas dentro
   do `update_free`. Sonda `VICTORY_REFRESH_SPLIT` fica no código (diag, desligada).
+- Usuário (27/11): "pode ir concluindo tudo, n precisa ficar me perguntando" → seguir os passos sem
+  perguntar entre eles (push ao GitHub ainda pede OK). Passo 3b (dentro do `update_free`) fica para
+  depois do 4 e do 5.
+
+### Passo 4 em andamento: trim de command allocators (o "pool de preludes" não vale)
+- Prelude já é preguiçoso (`VICTORY_LAZY_PRELUDE`, padrão ON) e pequeno: não é onde está a RAM.
+  O "memory map" da base (`144058`) mostra **76×64 MB + 109×32 MB write-combined = 8,3 GB**: blocos de
+  command allocators das listas principais, que ficam no tamanho do pico para sempre.
+- **`VICTORY_ALLOCATOR_TRIM=1`** (desligado por padrão; `=<mín>,<resets>`, padrão 2048,32): `HostList`
+  conta comandos (`count_op` nos 4 pontos de draw/dispatch/mesh/indexed do `draw.rs`); no `reset`, se a
+  lista já gravou ≥ 2.048 comandos e ficou 32 resets seguidos abaixo de 1/8 do pico, ganha allocator
+  novo (`allocator` agora é `Mutex`), o velho é solto. Log "host lists given a fresh command allocator so
+  far" em potências de 2. Regra pura `trim_step` com teste (`host::allocator_trim_tests`) ok.
+- **Medido — SEM GANHO, fica desligado:** base `run-20261127-155928` × `TRIM=1` `-160650` (só 4–7 trocas)
+  × `TRIM=256,4` `-161742` (**8.192 trocas**): privada aos 360 s 25,9 / 25,6 / 26,1 GB; write-combined
+  (top 20 do memory map) ~9,6 / 9,6 / 9,9 GB. Ou seja, **o write-combined não é dos allocators** (ou o
+  driver não devolve): provavelmente heaps de upload/staging do driver. Código fica (desligado).
+  0 device lost nas três.
+
+### Passo 3b: dentro do `Shadow::update` (sondas, `VICTORY_REFRESH_SPLIT=1`)
+- Nova linha "inside the refreshes per frame (threads' sums)" (`shadow::UPDATE_NS`, `update_free` /
+  `copy_stale` → `copy_stale_inner`). `run-20261127-161742`, barco ~3,5k draws: **write watch
+  4,3–5,1 ms**, páginas 0,3 ms, **copiar 41 MB 4,4–4,7 ms** (~9 GB/s, ok), cópia inteira 0.
+- Linha "asking about title memory": 252 consultas ao kernel/frame (2,7 ms, 1,46 GB varridos), ~300
+  recusadas (bloco protegido → guard), ~200 blocos voltam a read-only/frame (1,8 ms de VirtualProtect),
+  1,5 ms esperando o lock dos guards, ~220 guard faults/frame.
+- **Conclusão:** o resto do custo do refresh é a máquina write-watch/guards, já muito ajustada antes
+  (`GUARD_REST`, `WATCH_FAST`, `ASK_RANGE`); ganho de parede possível ~1 ms. Não mexido. Ideia, se
+  voltar: blocos escritos todo frame (anéis) não deveriam voltar a read-only (protege → falta → abre a
+  cada frame); medir por bloco quantas vezes seguidas é re-protegido e escrito.
+
+## Resumo do plano do Antigravity (fechado em 27/11)
+- Fase 0 + DPI: **feito** (−1,0 a −1,4 GB privada, janela 1813x1020). Commit 42da124.
+- 1A shapes: **feito** (vazamento parou; teto não é mais atingido). Commit 4123627.
+- 1B preludes/allocator trim: **sem ganho** (acima). 3.1 refresh epoch: **sem ganho possível** (checagem
+  é ~1,3 ms de soma). 4.5 pipelines: **premissa errada** (os draws perdidos são o RT pulado).
+- Não feitos (duvidosos/grandes): mimalloc, `SKIP_PIPELINES` no release, `pool.rs` REST/SPARE,
+  buffer pool, `SUBMIT_PIPE`, DLSS FG/Reflex, máscaras do DLSS, filtro de céu no ambiente.
+- Pendente do usuário: paginação fixa 32–48 GB (commit livre chegou a ~350 MB na base).
+
+### Passo 5 (pipelines ausentes) — premissa errada, deixado de lado
+- Os ~110–470 draws/frame "dropped without a host pipeline" são quase todos **`skipped shader`** (lista
+  `rt_off_hashes.txt`, de propósito) e "a stage of the ray-tracing structure builder, which is off"
+  (`run-20261127-153217`: 333 + ~70 linhas de skipped × 10 do builder). **Não** são os 29 pipelines.
+- Os 29 (`device.rs unknown_pipeline`, slots 0x1c8 ×16 e 0x218 ×13) são chamados só na carga; a descrição
+  parece `[objeto (vtable title+…0a40), (ptr,tamanho)×4, …, hash 64-bit]` (pares tipo 0x948a27300/0x200).
+  Implementar = engenharia reversa de API própria do Xbox; efeito visual desconhecido. Fica como ideia.
 
 ## Repositório público na conta SantosFktt (2026-11-27)
 
@@ -333,6 +380,8 @@ paginação: automático, 2 GB (pouco: ver abaixo).
   Fecha o jogo, abre, aperta Enter (=A) até >1000 draws/frame, espera, imprime fps,
   ms, **GPU** e **preparing** (CPU), draws, descartes, memória. Print em `%TEMP%\victory-shot.png`.
   Log de cada rodada: `logs\run-*.log` (leia com FileStream compartilhado; o arquivo fica travado).
+- **Pedido do usuário:** ao terminar de analisar uma rodada, **sempre feche o jogo**
+  (`Get-Process victory,victory_sm | Stop-Process -Force`): o `measure.ps1` deixa o jogo aberto.
 - **Armadilhas:** o `play.ps1` apaga todo `VICTORY_*` herdado (passe por `-Env`).
   O script traz a janela do jogo para a frente e aperta Enter: o usuário pode fechar
   a janela sem querer (aconteceu numa rodada: "AppHangTransient", log parou no menu).

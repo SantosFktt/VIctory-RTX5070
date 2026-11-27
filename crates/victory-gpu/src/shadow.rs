@@ -4214,6 +4214,8 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let split = update_split().then(std::time::Instant::now);
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if crate::watch::pool_scratch() {
                 thread_local! {
@@ -4221,6 +4223,10 @@ impl Shadow {
                 }
                 let mut written = WRITTEN.with_borrow_mut(std::mem::take);
                 let got = crate::watch::writes_into(from, to, true, &mut written);
+                #[cfg(feature = "diagnostics")]
+                if let Some(t) = split {
+                    UPDATE_NS[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 if let Some(now) = got {
                     let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                     self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
@@ -4269,6 +4275,11 @@ impl Shadow {
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+        #[cfg(feature = "diagnostics")]
+        if split.is_some() {
+            UPDATE_NS[3].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            UPDATE_NS[5].fetch_add((to - from) as u64, Ordering::Relaxed);
+        }
         to - from
     }
 
@@ -4333,6 +4344,21 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let started = update_split().then(std::time::Instant::now);
+        #[cfg(feature = "diagnostics")]
+        let taken_before = UPDATE_NS[2].load(Ordering::Relaxed);
+        let bytes = self.copy_stale_inner(from, to, now, written);
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = started {
+            // The page walk and its locks: the whole, less the taking.
+            let taking = UPDATE_NS[2].load(Ordering::Relaxed).saturating_sub(taken_before);
+            UPDATE_NS[1].fetch_add((t.elapsed().as_nanos() as u64).saturating_sub(taking), Ordering::Relaxed);
+        }
+        bytes
+    }
+
+    fn copy_stale_inner(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
@@ -4384,7 +4410,14 @@ impl Shadow {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        #[cfg(feature = "diagnostics")]
+        let taking = update_split().then(std::time::Instant::now);
         let bytes = self.take_all(runs);
+        #[cfg(feature = "diagnostics")]
+        if let Some(t) = taking {
+            UPDATE_NS[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            UPDATE_NS[4].fetch_add(bytes as u64, Ordering::Relaxed);
+        }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -6107,3 +6140,18 @@ pub(crate) fn near(va: u64) -> String {
     }
     text
 }
+
+/// Inside refreshes of copies (`VICTORY_REFRESH_SPLIT=1`, diagnostics),
+/// the threads' sums since the last line: nanoseconds asking the write
+/// watch, walking pages for what is stale (with its locks), taking the
+/// stale runs, copying unwatched ranges whole; then bytes taken, bytes
+/// copied whole.
+#[cfg(feature = "diagnostics")]
+pub(crate) static UPDATE_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn update_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_SPLIT").is_some_and(|v| v == "1"))
+}
+
