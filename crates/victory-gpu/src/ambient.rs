@@ -51,6 +51,14 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// LOCAL (RTX 5070): gives the reflection rays that found nothing the
+    /// sky's light (`sr_tracing:CS_RayMiss`). Without rays that is every
+    /// ray the screen could not answer, indoors too: eyes in shadow shine
+    /// with the sky's colour, water flickers between the trees the screen
+    /// shows and the sky. The program that writes what the screen found
+    /// comes after it, so bounding its image right after it bounds the
+    /// misses alone (`VICTORY_AMBIENT_MISS`).
+    Miss,
 }
 
 /// The program's part in this, by its name in the container.
@@ -62,6 +70,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_RayMiss_") && !has(b"CS_RayMiss_Volumetrics") {
+        Some(Role::Miss)
     } else {
         None
     }
@@ -75,6 +85,9 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where the reflection rays' light is, at half the picture's size
+/// (R11G11B10_FLOAT; `run-20261127-194446`, frame listing).
+pub(crate) const MISS: (u8, u32) = (1, 104);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -121,6 +134,17 @@ fn most() -> f32 {
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default();
         set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(4.0)
+    })
+}
+
+/// LOCAL: how many times the estimate the reflection rays that found
+/// nothing may keep (`VICTORY_AMBIENT_MISS=<multiple>`; unset or 0: what the
+/// title has, the sky's light). See [`Role::Miss`].
+fn miss() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_MISS").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
     })
 }
 
@@ -326,6 +350,35 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef MISS
+RWTexture2D<float3> reflected : register(u0);
+// The reflection rays that found nothing hold the sky's light: no more than
+// `most` times the light around this part of the picture (the four points of
+// the grid around it, a little of the room's slow mean). What the screen found
+// is written after this, over it.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void bound_miss(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float3 c = reflected[at.xy];
+    if (any(isnan(c)) || any(isinf(c))) { reflected[at.xy] = 0; return; }
+    float2 g = (float2(at.xy) + 0.5) / float2(width, height) * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float3 around = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float w = (k & 1 ? f.x : 1 - f.x) * (k >> 1 ? f.y : 1 - f.y);
+        uint at0 = (q.y * PX + q.x) * 3;
+        around += w * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    }
+    around = lerp(around, cells[CELLS].rgb, 0.2);
+    float cap = max(dot(around, LUMA) * most, 1e-6);
+    float has = dot(c, LUMA);
+    if (has > cap) reflected[at.xy] = c * (cap / has);
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
@@ -425,6 +478,7 @@ struct Pass {
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    miss: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -456,6 +510,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
+    let miss = pipeline("MISS", s!("bound_miss"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -465,6 +520,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         gather,
         raise,
         air,
+        miss,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -490,6 +546,10 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the grid of the light around has been worked out once
+/// ([`Role::Resolve`]): [`Role::Miss`] reads it.
+static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
@@ -521,9 +581,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
-    static SAID: Mutex<u32> = Mutex::new(0);
+    if role == Role::Miss && (constant > 0.0 || miss() == 0.0 || !GATHERED.load(Ordering::Relaxed)) {
+        return false;
+    }
+    static SAID: Mutex<[u32; 4]> = Mutex::new([0; 4]);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let said = &mut said[role as usize];
         if *said < 4 {
             *said += 1;
             tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
@@ -540,7 +604,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.size[0];
     words[7] = views.size[1];
     words[8] = follow(role).to_bits();
-    words[9] = most().to_bits();
+    words[9] = if role == Role::Miss { miss() } else { most() }.to_bits();
     words[10] = air().to_bits();
     if let Some(s) = settle() {
         words[12] = s.jump.to_bits();
@@ -571,10 +635,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Miss => run(&pass.miss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
+                    GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -603,6 +669,9 @@ mod tests {
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"CS_TemporalResolve"), None);
+        assert_eq!(role(b"sr_tracing:CS_RayMiss_de6b91a6_Wrapped"), Some(Role::Miss));
+        assert_eq!(role(b"sr_tracing:CS_RayMiss_Volumetrics_0c0ffee0_Wrapped"), None);
+        assert_eq!(role(b"indirect_diffuse_lighting:CS_ScreenProbe_RayMiss_0c0ffee0_Wrapped"), None);
     }
 
     /// The passes compile with the system's compiler and the host takes them.

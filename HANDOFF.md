@@ -218,6 +218,54 @@ Usuário aprovou a ordem ("Sim, começa").
 - Outro suspeito que entrou em 27/11: `VICTORY_WAVE_LDS_LOOSE=1` (aproximação em 28 compute: partículas,
   `vfx_triangleClip`, água). Teste visual: `-Env 'VICTORY_WAVE_LDS_LOOSE=0'` (água/partículas podem sumir).
 - Sonda `upcheck` corrigida (note por run) fica no código.
+- **Usuário (27/11 ~19:20): com `FETCH_CHECK` as deformações pararam.** Sobra: luz que pisca "em outra cor"
+  em partes da iluminação e na superfície da água, dentro de cômodos e nos rostos de poucos personagens.
+
+### Luz/reflexo "em outra cor" (27/11, depois do FETCH_CHECK)
+- Teste visual: scratchpad `visual.ps1` (abre como o usuário joga: `-SeriesX -Dlss quality`, Enter até o
+  mundo, espera `-Wait` s, `burst.ps1`, fecha). Com `-Wait 75` cai na entrevista da Lucia na prisão
+  (close de rosto com sombra dura): **os olhos na parte em sombra brilham lilás** (cor do céu), em várias
+  tomadas (`vstill` s010–s015, s024–s026, s048–s058). A pele faz sombra certa (shadow map); o olho não.
+- **Não é** `WAVE_LDS_LOOSE` (`=0`: igual) nem a lista `rt_off_hashes` (`-RayTracing`: igual).
+- Causa provável: os reflexos especulares do título (`sr_tracing:*`: `CS_RayPrePass_*_SSR` → raios em
+  tela; o que falha vai para `CS_RaytraceVBuffer_*` contra a BVH, que com `VICTORY_BVH_MISS=1` sempre
+  erra → `sr_tracing:CS_RayMiss` põe a sonda do céu; depois `sr_denoising:CS_TemporalResolve*/Upscale*`).
+  Dentro de casa o reflexo vira céu: olho lilás; na água alterna entre o SSR (árvores) e o céu (pisca de
+  cor). O `ambient.rs` (estimativa da luz da cena) só cobre a luz **difusa** (`CS_ScreenProbes_TemporalResolve`).
+- Captura (`VICTORY_CAPTURE=<pasta>;VICTORY_CAPTURE_WORLD=1;VICTORY_CAPTURE_WORLD_ALSO=1700`,
+  `run-20261127-194446`, `frame-8921-ops.txt`; nomes dos shaders por hash com `translate --list` +
+  `VICTORY_TRANSLATE_ONLY`): em cada lista `CS_RayMiss` grava o céu na imagem de reflexo de meia
+  resolução (640x360 R11G11B10, tabela 1 + 104) e **logo depois** `CS_ResolveScreenSpace` grava por cima
+  o que o SSR achou (mesma imagem, 1 + 128). O `CS_DeferredFallbacks*_SkyProbe` (antes, na mesma lista)
+  também põe céu nela. Depois `sr_denoising` sobe para 1280x720 (R9G9B9E5 em R32_UINT).
+- **Correção: `Role::Miss` no `ambient.rs` (`VICTORY_AMBIENT_MISS=<múltiplo>`, desligado sem a chave).**
+  Depois de cada `CS_RayMiss` (despacho indireto: gancho novo no fim de `execute_indirect`, só para esse
+  papel), limita a imagem a N× a estimativa da luz em volta (grade 160x90 `points` + 20% da média lenta).
+  Os acertos de tela vêm depois e não são tocados.
+  `run-20261127-195648` (`MISS=2`): **olhos na sombra escuros e naturais, íris visível no olho
+  iluminado** (`eyes-compare.png`: antes/depois). Cenas externas iguais. FPS em regime igual (45–47 nas
+  leituras estáveis; as médias diferem só pelas cargas de troca de cena).
+- **Água: faixas escuras retangulares que mudam de lugar a cada frame** (cena do barco, `visual.ps1
+  -Wait 140`, `run-20261127-200221`). `MISS=2` não mexe nelas. Com `WAVE_LDS_LOOSE=0` somem, mas a água
+  fica escura sem a cor turquesa (o programa não roda). Causa:
+  `water_shading:CS_TransmissionVolumetrics_Tiled` (+`_LocalLights`, `Submerged`) traduzido como "local
+  waves (APPROXIMATE)" (cada meia-wave com sua redução/LDS).
+  Com `VICTORY_WAVE_WIDE=1` os três saem na forma **exata** "wave-wide branches" (validados, pipeline
+  criado). Mas o `WAVE_WIDE` global segue desligado (derrubou a placa em `ptfx_CS_lightAtlas_*`).
+  **Novo `VICTORY_WAVE_WIDE_FOR=<nomes>`** (`emit/mod.rs wide_for`, procura o nome nas partes do
+  container; entra na chave do cache): forma larga só para os programas nomeados. Offline:
+  `=CS_TransmissionVolumetrics` → os 3 da água exatos, os outros 5 do LDS solto iguais.
+- **Mas a forma exata não tirou as manchas** (`run-20261127-202356`, `WIDE_FOR=CS_TransmissionVolumetrics`,
+  sem queda da placa): a volumetria não é a causa (com `LOOSE=0` a água inteira fica escura e esconde as
+  manchas). **`-Quality` (RELAY=1, CARD_STEPS=0) também tem as manchas** (`run-20261127-203236`): não é
+  sincronia. Os descartes por frame são só RT pulado + construtor da BVH (nenhum motivo de água). Forma das
+  manchas: remendos quadrados no mundo (de lado viram faixas horizontais), mais escuros, como **buracos na
+  malha da água** mostrando o fundo. Próximo: captura (`VICTORY_CAPTURE`) na cena do barco e seguir
+  `water_tessellation`/`water_micro_geom_renderer` (`CS_CullWaterPatches*` sai "without skips", exato).
+  `VICTORY_WAVE_WIDE_FOR` fica no código, desligado por padrão.
+- `VICTORY_AMBIENT_MISS=2` **ligado por padrão no `play-5070.ps1`**.
+- Visto de passagem: com `LDS_LOOSE=0` (retradução do cache) a camisa havaiana saiu em blocos
+  arco-íris (o mesmo de antes, linha ~83), nas outras rodadas não. Streaming/textura, não mexido.
 
 ## Resumo do plano do Antigravity (fechado em 27/11)
 - Fase 0 + DPI: **feito** (−1,0 a −1,4 GB privada, janela 1813x1020). Commit 42da124.

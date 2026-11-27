@@ -452,6 +452,29 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+/// LOCAL (RTX 5070): `VICTORY_WAVE_WIDE_FOR=<name>,...` takes the wave-wide form
+/// ([`widen`], group barriers in branches) for the programs whose container names one of
+/// these, as `VICTORY_WAVE_WIDE=1` does for every program. The water's tiled transmission
+/// (`water_shading:CS_TransmissionVolumetrics_Tiled*`) has no other exact form; taken half-wave
+/// by half-wave (local waves, APPROXIMATE) its tiles came out dark in strips across the water
+/// that moved every frame (`run-20261127-200221`).
+fn wide_for(c: &Container) -> bool {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        std::env::var("VICTORY_WAVE_WIDE_FOR")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    !names.is_empty()
+        && c.parts.iter().any(|part| {
+            names.iter().any(|n| part.data.windows(n.len()).any(|w| w == n.as_bytes()))
+        })
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -534,7 +557,8 @@ pub fn emit(
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1");
+        // LOCAL (RTX 5070): or for the programs `VICTORY_WAVE_WIDE_FOR` names ([`wide_for`]).
+        let wide_on = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1") || wide_for(c);
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {

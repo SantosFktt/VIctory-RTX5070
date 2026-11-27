@@ -128,6 +128,7 @@ fn build() -> [u8; 32] {
             "VICTORY_NAN_SCRUB",
             "VICTORY_CONSTANT_MARKS",
             "VICTORY_WAVE_LDS_LOOSE",
+            "VICTORY_WAVE_WIDE_FOR",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

@@ -189,6 +189,10 @@ $tuned.VICTORY_WINDOW_FULL = '1'
 # up over the right bytes. The check re-fetches them until they come down whole; no fps cost measured
 # (34.3 fps / 31.1 ms against 33.5-33.9 / 31-32.6). -Env 'VICTORY_FETCH_CHECK=0' turns it off.
 $tuned.VICTORY_FETCH_CHECK = '1'
+# Reflection rays that find nothing get the sky's light (no ray-tracing structures on NVIDIA), indoors too:
+# eyes in shadow shone lilac, glossy things took the sky's colour. Bounded to 2 times the light around
+# (crates\victory-gpu\src\ambient.rs Role::Miss; no fps cost measured). -Env 'VICTORY_AMBIENT_MISS=0' turns it off.
+$tuned.VICTORY_AMBIENT_MISS = '2'
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 # Every run's log kept in logs\, for measuring (crates\victory-core\src\logging.rs).
 $logs = Join-Path $PSScriptRoot '..\logs'
