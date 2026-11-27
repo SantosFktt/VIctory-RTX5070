@@ -64,6 +64,9 @@ if ($true) {
     $tuned.VICTORY_UNDER_THREADS = '6'; $tuned.VICTORY_WIDE_SPIN = '50'
     # card_dirty looks only at touched copies (A/B same session: ~0.7 ms less a frame).
     $tuned.VICTORY_CARD_TOUCHED_LIST = '1'
+    # Reuse compact run/dirty/written buffers and pre-size hot submit vectors (A/B same session:
+    # merge_under_writes 5.0 -> 2.9 ms, frame 37.5 -> 35.5 / 36.4 -> 35.1 ms, picture verified).
+    $tuned.VICTORY_POOL_SCRATCH = '1'
     # Windows in card memory the CPU fills through the bus (with MIN_KB=64: 36.9 -> 36.0-36.7 ms, picture right).
     $tuned.VICTORY_WINDOWS_BAR_MB = '2048'
     # Indirect dispatches past 65,535 groups run as asked: the RTX 5070 (driver 621.40) runs every

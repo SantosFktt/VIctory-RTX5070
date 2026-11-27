@@ -268,6 +268,20 @@ Agora o gargalo é a thread de submissão (36.9 ms/frame trabalhando; GPU ociosa
 Entrar no gameplay com a tela bloqueada: `-Env 'VICTORY_KEYS=60:Enter,75:Enter,90:Enter,105:Enter'`
 (teclas por dentro do jogo, sem foco; só no build diag).
 
+## 2026-11-27: perfil PDB da `victory-submit` + `VICTORY_POOL_SCRATCH=1` — GANHO
+
+- **Testados e descartados (A/B mesma sessão, prisão ~4,3–4,5k draws, `run-20261127-010332.log` e `run-20261127-013017.log`):**
+  - `VICTORY_UNDER_PARTS` (37,9 × 37,5 ms — sem ganho; gargalo de `merge_under_writes` era `realloc` no heap do Windows, não leitura)
+  - `VICTORY_HEAPS_EARLY` (38,5/37,9 × 37,5 ms — sem ganho)
+  - `VICTORY_FAST_REFRESH` v1 e v2 (36,6 × 36,4 ms — ruído)
+- **Perfil PDB (`VICTORY_PROFILE=210,245,5`, 5.934 amostras em `victory-submit`):**
+  - 13,4% (~5 ms/frame) preso em `ntdll.dll` dentro de `realloc`/`alloc` (`word_runs_avx2` em `merge_under_writes`, `watch::writes`, `Host::submit`, `card_steps::does_of`, `take_card_dirty`, `detach_parts`).
+  - 10,5% em `Condvar::wait` (`SyncedHeaps::drop` 228 amostras, `Pool::each` de `merge_under_writes` 132, `wide` 127).
+  - 3,0% em `Mutex::lock_contended` (`watch::guards` 159 amostras).
+- **`VICTORY_POOL_SCRATCH=1` (GANHO — ligado em `play-5070.ps1`):**
+  - Pools reutilizáveis de runs compactos `(u16, u16)` (4 bytes vs 16) em `merge_under_writes` com reserva única em `card.dirty`, `joined_in_place` + `DIRTY_POOL` em `take_card_dirty`/`card_before`, `watch::writes_into` com scratch thread-local, e pré-alocação em `does_of`, `refresh_front`, `front_spans`, `stale_under_flights`, `ask_once` e `detach_parts`.
+  - A/B mesma sessão (`run-20261127-013017.log`, prisão ~4,3–4,5k draws): `merge_under_writes` caiu de **4,8–5,1 ms → 2,8–2,9 ms (−2,0 ms)**; frame caiu de **37,5 → 35,5 ms** (mediana 36,9 → 35,2) no ciclo 1 e **36,4 → 35,1 ms** (mediana 35,9 → 34,6, ~28,9 fps) no ciclo 2. Parte do ganho (~0,85 ms) virou espera maior em `SyncedHeaps::drop` (1,8 → 2,7 ms), mostrando que o próximo alvo direto é `sync_heaps` + `watch::guards`. Imagem conferida por print (`victory-ab2.png`, ok).
+
 ## Ideias / próximos passos (em ordem)
 
 1. ~~Build Zen 5~~ (feito: +3 %, ruído). ~~720p~~ (feito: −13 % fps, bem mais nítido).

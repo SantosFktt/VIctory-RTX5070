@@ -674,8 +674,36 @@ fn carded(shadow: &Arc<Shadow>) {
     }
 }
 
+/// Reusable dirty-range vectors for `take_card_dirty` (`VICTORY_POOL_SCRATCH`).
+static DIRTY_POOL: Mutex<Vec<Vec<(usize, usize)>>> = Mutex::new(Vec::new());
+
+fn take_dirty_buf(room: usize) -> Vec<(usize, usize)> {
+    let mut pool = DIRTY_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = pool.iter().position(|v| v.capacity() >= room) {
+        return pool.swap_remove(i);
+    }
+    if let Some(mut v) = pool.pop() {
+        v.reserve(room);
+        return v;
+    }
+    Vec::with_capacity(room)
+}
+
+/// Returns a dirty-range vector consumed by `Host::card_before` to [`DIRTY_POOL`].
+pub(crate) fn recycle_dirty(mut v: Vec<(usize, usize)>) {
+    if v.capacity() < 64 {
+        return;
+    }
+    v.clear();
+    let mut pool = DIRTY_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < 16 {
+        pool.push(v);
+    }
+}
+
 /// [`card_dirty`] of one copy.
 fn take_card_dirty(shadow: &Arc<Shadow>, sent_as: u64, fetched: u64, out: &mut Vec<(Arc<Shadow>, Vec<(usize, usize)>)>) {
+    let pooled = crate::watch::pool_scratch();
     {
         let ranges = shadow
             .card
@@ -683,10 +711,15 @@ fn take_card_dirty(shadow: &Arc<Shadow>, sent_as: u64, fetched: u64, out: &mut V
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                // (Left with room for as many: thousands of runs a frame
-                // went in one by one, the list grown from nothing each time.)
                 let room = dirty.len();
-                let ranges = joined(std::mem::replace(&mut *dirty, Vec::with_capacity(room)));
+                let raw = if pooled {
+                    std::mem::replace(&mut *dirty, take_dirty_buf(room))
+                } else {
+                    // (Left with room for as many: thousands of runs a frame
+                    // went in one by one, the list grown from nothing each time.)
+                    std::mem::replace(&mut *dirty, Vec::with_capacity(room))
+                };
+                let ranges = if pooled { joined_in_place(raw) } else { joined(raw) };
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -811,6 +844,28 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// Same as [`joined`], sorting and compacting in place with zero heap allocations.
+fn joined_in_place(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    if ranges.windows(2).any(|w| w[0] > w[1]) {
+        ranges.sort_unstable();
+    }
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (from, to) = ranges[read];
+        if from <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(to);
+        } else {
+            write += 1;
+            ranges[write] = (from, to);
+        }
+    }
+    ranges.truncate(write + 1);
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -2238,6 +2293,86 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Reusable compact per-page run buffers for `merge_under_writes` (`VICTORY_POOL_SCRATCH`).
+/// Each entry is `(from as u16, (len - 1) as u16)`: 4 bytes instead of 16, covering up to 64 KiB.
+static RUN_POOL: Mutex<Vec<Vec<(u16, u16)>>> = Mutex::new(Vec::new());
+
+fn take_run_buf() -> Vec<(u16, u16)> {
+    RUN_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(2048))
+}
+
+fn put_run_buf(mut v: Vec<(u16, u16)>) {
+    v.clear();
+    let mut pool = RUN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < 256 {
+        pool.push(v);
+    }
+}
+
+/// Compact [`word_runs`] into a caller-supplied `(u16, u16)` buffer (`(from, len - 1)`),
+/// for a slice inside one 64 KiB page (`title.len() <= PAGE`).
+fn word_runs_u16_into(at: usize, title: &[u8], held: &[u8], runs: &mut Vec<(u16, u16)>) {
+    runs.clear();
+    #[cfg(target_arch = "x86_64")]
+    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        unsafe { word_runs_u16_avx2_into(title, held, runs) };
+        return;
+    }
+    for (r, m) in dword_runs(at, title, held, 0) {
+        if m > 0 {
+            runs.push((r as u16, (m - 1) as u16));
+        }
+    }
+}
+
+/// # Safety
+/// AVX2, and two slices of one length `<= PAGE`, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_u16_avx2_into(title: &[u8], held: &[u8], runs: &mut Vec<(u16, u16)>) {
+    use std::arch::x86_64::*;
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n1)) if *a as usize + (*n1 as usize + 1) == from => *n1 = (*n1 as usize + len) as u16,
+        _ => runs.push((from as u16, (len - 1) as u16)),
+    };
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..8 {
+            // SAFETY: inside both slices (`i + 256 <= n`).
+            let same = unsafe {
+                _mm256_cmpeq_epi32(
+                    _mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast()),
+                    _mm256_loadu_si256(held.as_ptr().add(i + 32 * k).cast()),
+                )
+            };
+            differ |= u64::from(!_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8) << (8 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            push(i, 4);
+        }
+        i += 4;
+    }
+}
+
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
@@ -3587,6 +3722,7 @@ impl Shadow {
         // copy in the PC's memory in the snapshot.
         let busy = if crate::watch::light() { joined(busy) } else { busy };
         let base = start / PAGE;
+        let pooled = crate::watch::pool_scratch();
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3594,13 +3730,40 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
-                note_stale(1);
-                return true;
-            };
-            let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+            let (now, stale) = if pooled {
+                thread_local! {
+                    static WRITTEN: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                let mut written = WRITTEN.with_borrow_mut(std::mem::take);
+                let Some(now) = crate::watch::writes_into(a, e, true, &mut written) else {
+                    WRITTEN.with_borrow_mut(|slot| {
+                        if written.capacity() > slot.capacity() {
+                            *slot = written;
+                        }
+                    });
+                    note_stale(1);
+                    return true;
+                };
+                let stale = {
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    stale_pages_in(base, &copied, a, e, &written)
+                };
+                WRITTEN.with_borrow_mut(|slot| {
+                    if written.capacity() > slot.capacity() {
+                        *slot = written;
+                    }
+                });
+                (now, stale)
+            } else {
+                let Some((now, written)) = crate::watch::writes(a, e, true) else {
+                    note_stale(1);
+                    return true;
+                };
+                let stale = {
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    stale_pages_in(base, &copied, a, e, &written)
+                };
+                (now, stale)
             };
             if stale.is_empty() {
                 continue;
@@ -3624,50 +3787,117 @@ impl Shadow {
                 note_stale(3);
                 return true;
             }
-            // A page's part in the range, compared and put in: the runs it
-            // changed; none for a page that is not there (left as it is, and
-            // looked at again next time) or that had too many.
-            type Done = Option<Vec<(usize, usize)>>;
             let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
-            let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
-            let one = |i: usize| {
-                let (lo, hi) = page_of(i);
-                if lo < hi && !over.load(Ordering::Relaxed) {
-                    // SAFETY: the reference holds the copy's bytes at the
-                    // copy's offsets, and these are in a declared range; the
-                    // locks held above keep out what else writes them, and
-                    // no two pages are the same.
-                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
-                    match runs {
-                        Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
-                        Err(()) => over.store(true, Ordering::Relaxed),
+            let mut taken = Vec::with_capacity(stale.len());
+            if pooled {
+                type DonePooled = Option<Vec<(u16, u16)>>;
+                let done: Vec<Mutex<DonePooled>> = stale.iter().map(|_| Mutex::new(None)).collect();
+                let one = |i: usize| {
+                    let (lo, hi) = page_of(i);
+                    if lo < hi && !over.load(Ordering::Relaxed) {
+                        // SAFETY: as below.
+                        let runs = unsafe { self.merge_page_under_writes_pooled(lo, hi - lo, held as *mut u8, &left) };
+                        match runs {
+                            Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
+                            Err(()) => over.store(true, Ordering::Relaxed),
+                        }
+                    }
+                };
+                if stale.len() > 2 && under_wide() {
+                    crate::land::each_under(stale.len(), &one);
+                } else {
+                    (0..stale.len()).for_each(one);
+                }
+                *runs_left = left.into_inner().max(0) as usize;
+                let mut total_runs = 0usize;
+                let mut total_bytes = 0u64;
+                let mut page_runs: Vec<(usize, Vec<(u16, u16)>)> = Vec::with_capacity(stale.len());
+                for (i, runs) in done.into_iter().enumerate() {
+                    let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
+                        continue;
+                    };
+                    let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
+                    total_runs += runs.len();
+                    total_bytes += runs.iter().map(|r| r.1 as u64 + 1).sum::<u64>();
+                    if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
+                        taken.push(stale[i]);
+                    }
+                    page_runs.push((lo - start, runs));
+                }
+                if total_runs > 0 {
+                    MERGED[1].fetch_add(total_runs as u64, Ordering::Relaxed);
+                    MERGED[2].fetch_add(total_bytes, Ordering::Relaxed);
+                    if let Some(card) = &self.card {
+                        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                        dirty.reserve(total_runs);
+                        for (base_off, runs) in &page_runs {
+                            for &(r, m1) in runs {
+                                let from = base_off + r as usize;
+                                let to = from + m1 as usize + 1;
+                                match dirty.last_mut() {
+                                    Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
+                                    _ => dirty.push((from, to)),
+                                }
+                            }
+                        }
+                        if !card.touched.swap(true, Ordering::AcqRel)
+                            && let Some(me) = card.me.get()
+                        {
+                            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+                        }
                     }
                 }
-            };
-            // (Not on the threads of `wide`: the thread that waits there
-            // takes whatever work comes, and a landing's takes the lock.)
-            if stale.len() > 2 && under_wide() {
-                crate::land::each_under(stale.len(), &one);
+                let mut pool = RUN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                for (_, mut runs) in page_runs {
+                    if pool.len() < 256 {
+                        runs.clear();
+                        pool.push(runs);
+                    }
+                }
             } else {
-                (0..stale.len()).for_each(one);
-            }
-            *runs_left = left.into_inner().max(0) as usize;
-            let mut taken = Vec::new();
-            for (i, runs) in done.into_iter().enumerate() {
-                let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
-                    continue;
+                // A page's part in the range, compared and put in: the runs it
+                // changed; none for a page that is not there (left as it is, and
+                // looked at again next time) or that had too many.
+                type Done = Option<Vec<(usize, usize)>>;
+                let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
+                let one = |i: usize| {
+                    let (lo, hi) = page_of(i);
+                    if lo < hi && !over.load(Ordering::Relaxed) {
+                        // SAFETY: the reference holds the copy's bytes at the
+                        // copy's offsets, and these are in a declared range; the
+                        // locks held above keep out what else writes them, and
+                        // no two pages are the same.
+                        let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
+                        match runs {
+                            Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
+                            Err(()) => over.store(true, Ordering::Relaxed),
+                        }
+                    }
                 };
-                let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
-                MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
-                // Taken, if the range holds all of the page that is in the
-                // copy; else the rest of it is the refresh's, which notes
-                // only whole pages, and the page is looked at again.
-                if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
-                    taken.push(stale[i]);
+                // (Not on the threads of `wide`: the thread that waits there
+                // takes whatever work comes, and a landing's takes the lock.)
+                if stale.len() > 2 && under_wide() {
+                    crate::land::each_under(stale.len(), &one);
+                } else {
+                    (0..stale.len()).for_each(one);
+                }
+                *runs_left = left.into_inner().max(0) as usize;
+                for (i, runs) in done.into_iter().enumerate() {
+                    let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
+                        continue;
+                    };
+                    let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
+                    MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                    MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                    self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
+                    // Taken, if the range holds all of the page that is in the
+                    // copy; else the rest of it is the refresh's, which notes
+                    // only whole pages, and the page is looked at again.
+                    if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
+                        taken.push(stale[i]);
+                    }
                 }
             }
             drop(before);
@@ -3686,6 +3916,72 @@ impl Shadow {
             }
         }
         false
+    }
+
+    /// Pooled compact variant of [`Shadow::merge_page_under_writes`] (`VICTORY_POOL_SCRATCH`):
+    /// writes `(from as u16, (len - 1) as u16)` into a recycled buffer from [`RUN_POOL`].
+    unsafe fn merge_page_under_writes_pooled(
+        &self,
+        lo: usize,
+        n: usize,
+        held: *mut u8,
+        left: &std::sync::atomic::AtomicI64,
+    ) -> Result<Option<Vec<(u16, u16)>>, ()> {
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let title = &mut title[..n];
+            if !crate::host::read_into(lo as *const u8, title) {
+                return Ok(None);
+            }
+            MERGED[0].fetch_add(1, Ordering::Relaxed);
+            let at = lo - self.start as usize;
+            // SAFETY: the caller's.
+            let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+            let mut runs = take_run_buf();
+            if self.card.is_some() {
+                if crate::host::words_under() {
+                    word_runs_u16_into(lo, title, held, &mut runs);
+                } else {
+                    for (r, m) in changed_runs(title, held) {
+                        if m > 0 {
+                            runs.push((r as u16, (m - 1) as u16));
+                        }
+                    }
+                }
+                let own = |&&(r, m1): &&(u16, u16)| {
+                    !crate::host::words_under() || !crate::host::goes_as_words(at + r as usize, m1 as usize + 1)
+                };
+                let copies = runs.iter().filter(own).count() as i64;
+                if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
+                    put_run_buf(runs);
+                    return Err(());
+                }
+                let was = (!runs.is_empty() && crate::host::upcheck::on()).then(|| held.to_vec());
+                for &(r, m1) in &runs {
+                    let (r, m) = (r as usize, m1 as usize + 1);
+                    held[r..r + m].copy_from_slice(&title[r..r + m]);
+                }
+                if let Some(was) = was {
+                    crate::host::upcheck::note(self.id, at, &was, held);
+                }
+                return Ok(Some(runs));
+            }
+            for (r, m) in changed_runs(title, held) {
+                if m > 0 {
+                    runs.push((r as u16, (m - 1) as u16));
+                }
+            }
+            for &(r, m1) in &runs {
+                let (r, m) = (r as usize, m1 as usize + 1);
+                // SAFETY: inside the copy's mapping.
+                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
+                held[r..r + m].copy_from_slice(&title[r..r + m]);
+            }
+            Ok(Some(runs))
+        })
     }
 
     /// Of [`Shadow::merge_under_writes`]: title memory `[lo, lo + n)`, in one
@@ -3828,7 +4124,37 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            if crate::watch::pool_scratch() {
+                thread_local! {
+                    static WRITTEN: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                let mut written = WRITTEN.with_borrow_mut(std::mem::take);
+                let got = crate::watch::writes_into(from, to, true, &mut written);
+                if let Some(now) = got {
+                    let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                    self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                    let copied = self.copy_stale(from, to, now, &written);
+                    WRITTEN.with_borrow_mut(|slot| {
+                        if written.capacity() > slot.capacity() {
+                            *slot = written;
+                        }
+                    });
+                    self.refresh_check(from, to);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        use crate::copystat::{C, add};
+                        add(C::Checked, (to - from) as u64);
+                        add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                    }
+                    return copied;
+                }
+                WRITTEN.with_borrow_mut(|slot| {
+                    if written.capacity() > slot.capacity() {
+                        *slot = written;
+                    }
+                });
+                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            } else if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
@@ -3841,8 +4167,9 @@ impl Shadow {
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                 }
                 return copied;
+            } else {
+                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             }
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);

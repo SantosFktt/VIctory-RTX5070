@@ -3040,7 +3040,12 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     // Where each copy is in it, if shaders may be writing it (none begins to
     // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
-    let mut places: ByCopy<Option<usize>> = ByCopy::default();
+    let mut places: ByCopy<Option<usize>> = if crate::watch::pool_scratch() {
+        let cap: usize = runs.iter().map(|l| l.deferred().copies.len()).sum();
+        ByCopy::with_capacity_and_hasher((cap / 4).min(8192), Default::default())
+    } else {
+        ByCopy::default()
+    };
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::Refresh(shadow, address, len) = step {
@@ -4409,10 +4414,21 @@ impl Host {
             used.push((false, sync));
         }
         drop(order);
+        let synced: Vec<Arc<crate::shadow::Shadow>> = if crate::watch::pool_scratch() {
+            dirty
+                .into_iter()
+                .map(|(shadow, ranges)| {
+                    crate::shadow::recycle_dirty(ranges);
+                    shadow
+                })
+                .collect()
+        } else {
+            dirty.into_iter().map(|(shadow, _)| shadow).collect()
+        };
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: synced,
             lists: used,
             sent_as,
             looks,
@@ -5587,7 +5603,12 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            let mut spans: ByCopy<(usize, usize)> = if crate::watch::pool_scratch() {
+                let cap: usize = runs.iter().map(|l| l.deferred().copies.len()).sum();
+                ByCopy::with_capacity_and_hasher((cap / 4).min(8192), Default::default())
+            } else {
+                ByCopy::default()
+            };
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
@@ -7626,11 +7647,12 @@ fn refresh_front() -> bool {
 /// stands: around what they write. What a later part refreshes is the
 /// title's bytes of before either.
 fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
-    let mut at: ByCopy<usize> = ByCopy::default();
+    let hint = if crate::watch::pool_scratch() { (steps.size_hint().0 / 4).min(8192) } else { 0 };
+    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(hint, Default::default());
     // (Copy, from, to), in the order they come, and the part that gave it to
     // shaders last.
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-    let mut given: Vec<u32> = Vec::new();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(hint);
+    let mut given: Vec<u32> = Vec::with_capacity(hint);
     let (mut part, mut last) = (1, usize::MAX);
     for step in steps {
         match step {
@@ -7885,9 +7907,15 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
-        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
+        let cap = if crate::watch::pool_scratch() {
+            runs.iter().map(|l| l.deferred().copies.len()).sum()
+        } else {
+            0
+        };
+        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> =
+            ByCopy::with_capacity_and_hasher((cap / 4).min(8192), Default::default());
         let mut due = Vec::new();
-        let mut touches = Vec::new();
+        let mut touches = Vec::with_capacity(cap + parts.len());
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
                 touches.push(Touch::Part);

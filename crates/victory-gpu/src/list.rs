@@ -388,10 +388,11 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
-    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
+    let cap = if crate::watch::pool_scratch() { lists.len() } else { 0 };
+    let mut parts: Parts = vec![(Vec::with_capacity(cap), Vec::new(), Vec::with_capacity(cap))];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
-    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::with_capacity(cap);
     for &this in lists {
         if this.is_null() {
             continue;

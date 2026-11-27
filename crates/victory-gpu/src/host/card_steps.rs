@@ -427,10 +427,15 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Forward>) {
-    let mut does = Vec::new();
+    let cap = if crate::watch::pool_scratch() {
+        runs.iter().map(|l| l.deferred().copies.len()).sum()
+    } else {
+        0
+    };
+    let mut does = Vec::with_capacity(cap);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(cap);
     let forwarding = place::forward();
     let mut forwards = Vec::new();
     // What the CPU's steps so far write, in order (from, to, the copy at its

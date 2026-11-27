@@ -136,6 +136,17 @@ struct Journal {
     kept: bool,
 }
 
+/// `VICTORY_POOL_SCRATCH=1`: reuse scratch/run/dirty buffers and pre-size hot
+/// vectors on the submission path to eliminate Windows heap realloc contention.
+pub(crate) fn pool_scratch() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_POOL_SCRATCH") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_POOL_SCRATCH"))
+}
+
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
 /// guarded, with the range held in [`ASKING`] and not under this lock. Under
@@ -729,6 +740,84 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
     Some(answer)
+}
+
+/// Same as [`writes`], reusing `out` instead of allocating a fresh `Vec`.
+pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let fill = |j: &Journal, out: &mut Vec<(usize, u64)>| {
+        out.clear();
+        out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+    };
+    {
+        let j = journal();
+        if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            fill(&j, out);
+            return Some(j.ahead_asked);
+        }
+    }
+    if guarded && published(start, end) {
+        #[cfg(feature = "diagnostics")]
+        {
+            tally(2, 1);
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+        }
+        let j = journal();
+        fill(&j, out);
+        return Some(next_asking());
+    }
+    let _range = Asking::hold(first, last);
+    {
+        let j = journal();
+        if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+            fill(&j, out);
+            return Some(j.ahead_asked);
+        }
+    }
+    let mut guards_asked = false;
+    let refused = guarded && light() && PROTECTED.any(first, last);
+    let pages = match if refused { None } else { kernel_written(first, last) } {
+        Some(pages) => pages,
+        None => {
+            guards_asked = true;
+            if !guarded {
+                return None;
+            }
+            #[cfg(feature = "diagnostics")]
+            let guarding = std::time::Instant::now();
+            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                let us = guarding.elapsed().as_micros() as u64;
+                add(C::GuardUs, us);
+                if written.is_some() {
+                    add(C::Watches, 1);
+                    add(C::WatchUs, us);
+                    slow(us);
+                }
+            }
+            written?
+        }
+    };
+    if pages.is_empty() {
+        let j = journal();
+        fill(&j, out);
+        return Some(next_asking());
+    }
+    let now = {
+        let mut j = journal_mut();
+        let now = next_asking();
+        for &(page, parts) in &pages {
+            j.note(page, parts, now);
+        }
+        fill(&j, out);
+        now
+    };
+    if guards_asked && light() {
+        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+    }
+    Some(now)
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
