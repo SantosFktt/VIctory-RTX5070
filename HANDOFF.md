@@ -16,8 +16,8 @@
   avatarmanz/VIctory-7900XTX). `origin` aponta para lá.
 - README reescrito no topo com o estado de 27/11 (DLSS 4, wave32, tabela por faixa de draws,
   o que foi medido e ficou desligado); a tabela de 26/11 ficou como "Earlier measurements".
-- Próximo: o usuário posta o pedido de inclusão no PortWatch VI (issue em 4lwayz/portwatch-vi);
-  rascunho em `C:\gta6\portwatch-issue.md` (fora do repo).
+- Pedido de inclusão no PortWatch VI postado: 4lwayz/portwatch-vi#267 (2026-11-27). Acompanhar
+  respostas lá; se pedirem correção, ajustar README e responder na issue.
 
 ## Compute wave64 recusados pela RTX 5070 (`0x80070057`) — corrigido offline (2026-11-27)
 
