@@ -144,6 +144,21 @@ Usuário aprovou a ordem ("Sim, começa").
   voltar: blocos escritos todo frame (anéis) não deveriam voltar a read-only (protege → falta → abre a
   cada frame); medir por bloco quantas vezes seguidas é re-protegido e escrito.
 
+## Depois do plano (27/11, usuário: "pode fazer oq precisar e bora pro próximo")
+
+### Janela sem borda 1:1 (em andamento)
+- `VICTORY_WINDOW_FULL=1` (desligado no código): `lifecycle.rs placed()` → `full_window()`: janela do
+  jogo cobre a tela toda (`GetSystemMetrics` SM_CX/CYSCREEN, em pixels reais com `DPI_AWARE`), estilo
+  `WS_POPUP|WS_SYSMENU|WS_MINIMIZEBOX` (+ `WS_VISIBLE` do jogo): sem borda nem barra de título; Alt+F4
+  e a barra de tarefas ainda fecham/minimizam. Log "title window over the whole screen". Teste
+  `a_full_window_is_the_whole_screen_without_a_border` ok (12/12 do lifecycle).
+- `scripts\shot.ps1`: `SetThreadDpiAwarenessContext(-4)` antes do `GetWindowRect`/`PrintWindow`: o print
+  não sai mais cortado.
+- **Medido (`run-20261127-172307.log`):** "title window over the whole screen ... to=(1920, 1080)";
+  print 1920x1080 inteiro (shot.ps1 corrigido), legenda/barba/adesivo nítidos, sem artefatos; 28,9 fps
+  (mediana 30,4) em 4,1k draws (base 28,7 em 4,2k): sem perda. **Ligado por padrão** no `play-5070.ps1`
+  (volta: `-Env 'VICTORY_WINDOW_FULL=0'`). Fechar: Alt+F4 ou barra de tarefas.
+
 ## Resumo do plano do Antigravity (fechado em 27/11)
 - Fase 0 + DPI: **feito** (−1,0 a −1,4 GB privada, janela 1813x1020). Commit 42da124.
 - 1A shapes: **feito** (vazamento parou; teto não é mais atingido). Commit 4123627.

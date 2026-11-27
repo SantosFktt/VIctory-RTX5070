@@ -110,7 +110,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (x, y, width, height, style) = placed(parent, x, y, width, height, style);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -136,7 +136,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (x, y, width, height, style) = placed(parent, x, y, width, height, style);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -147,6 +147,44 @@ pub extern "system" fn CreateWindowExA(
     hwnd
 }
 
+/// Where a title window goes and its style: the whole screen without a
+/// border with `VICTORY_WINDOW_FULL=1` ([`full_window`]), else fitted to
+/// the work area ([`fit`]).
+fn placed(parent: HWND, x: i32, y: i32, width: i32, height: i32, style: u32) -> (i32, i32, i32, i32, u32) {
+    dpi_aware();
+    if parent.is_null() && window_full() {
+        // SAFETY: plain queries of the primary screen's size.
+        let screen = unsafe { (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)) };
+        if screen.0 > 0 && screen.1 > 0 {
+            let placed = full_window(screen, style);
+            tracing::info!(width, height, to = ?(placed.2, placed.3), "title window over the whole screen, without a border (VICTORY_WINDOW_FULL=1)");
+            return placed;
+        }
+    }
+    let (x, y, width, height) = fit(parent, x, y, width, height);
+    (x, y, width, height, style)
+}
+
+/// Whether the title's window covers the whole screen without a border
+/// (`VICTORY_WINDOW_FULL=1`, off by default). With the window in the
+/// screen's own pixels (`VICTORY_DPI_AWARE=1`) and a 1920x1080 picture on a
+/// 1920x1080 screen, every pixel goes to the screen as it is: the bordered
+/// window fitted to the work area (the taskbar left out) scaled it to
+/// 1813x1020.
+fn window_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_FULL").is_some_and(|v| v == "1"))
+}
+
+/// The whole of a `screen` (width, height) as a window without border or
+/// title bar; it keeps the title's visibility, and the system menu and
+/// minimize box, so that Alt+F4 and the taskbar still close and minimize
+/// it.
+fn full_window(screen: (i32, i32), style: u32) -> (i32, i32, i32, i32, u32) {
+    let style = (style & wm::WS_VISIBLE) | wm::WS_POPUP | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX;
+    (0, 0, screen.0, screen.1, style)
+}
+
 /// A console title sizes its window to its render target (
 /// the title: 3840x2160 on a Series X), which can exceed the host's screen.
 /// A top-level window larger than the work area is shrunk to fit, keeping
@@ -154,7 +192,6 @@ pub extern "system" fn CreateWindowExA(
 /// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
 /// limit without changing the title's render targets.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
-    dpi_aware();
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -479,6 +516,20 @@ mod tests {
         let r: Routine = recording_routine;
         constrain_then_suspend(&[(1, r, 10), (2, r, 11)], &[(3, r, 20), (4, r, 21)]);
         assert_eq!(*CALLS.lock().unwrap(), [(10, 1), (11, 1), (20, 1), (21, 1)]);
+    }
+
+    #[test]
+    fn a_full_window_is_the_whole_screen_without_a_border() {
+        let titled = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
+        let (x, y, w, h, style) = full_window((1920, 1080), titled);
+        assert_eq!((x, y, w, h), (0, 0, 1920, 1080));
+        assert_eq!(style & wm::WS_CAPTION, 0, "no title bar");
+        assert_eq!(style & wm::WS_THICKFRAME, 0, "no sizing border");
+        assert_ne!(style & wm::WS_POPUP, 0);
+        assert_ne!(style & wm::WS_VISIBLE, 0, "visible as the title asked");
+        assert_ne!(style & wm::WS_SYSMENU, 0, "Alt+F4 still closes it");
+        let (.., hidden) = full_window((2560, 1440), wm::WS_OVERLAPPEDWINDOW);
+        assert_eq!(hidden & wm::WS_VISIBLE, 0, "hidden as the title asked");
     }
 
     #[test]
