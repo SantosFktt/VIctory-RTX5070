@@ -6,9 +6,13 @@
 # measured on the same card and processor): Series S profile, rendered at 720p (the highest
 # stable Series S render scale, +78% pixels over 540p) and upscaled by the title's own upscaler,
 # ray tracing mostly off. Pass -Resolution 540 for the old 540p scale.
-# -SeriesX / -Resolution / -Quality / -RayTracing as in play-nvidia.ps1:
-#   -Resolution 720       a sharper world (Series S outputs 1080p; 1080 there stops at start)
-#   -SeriesX -Resolution 1080
+# -SeriesX / -Output / -Resolution / -Quality / -RayTracing:
+#   (default)                       Series S 720p->1080p (~28-30 fps, lowest RAM, 60 fps menus)
+#   -Resolution 540                 Series S 540p->1080p (30+ fps unlocked)
+#   -SeriesX                        Series X 810p->1080p via VICTORY_OUTPUT=1920x1080 (~25 fps, full Series X quality)
+#   -SeriesX -Resolution 720        Series X 720p->1080p (~27-28 fps, full Series X quality)
+#   -SeriesX -Resolution 1080       Series X native 1080p (~23 fps, sharpest 1080p)
+#   -SeriesX -Output 1440 -Resolution 1080  Series X 1080p->1440p via VICTORY_OUTPUT=2560x1440
 # -SmoothMotion  the copy victory_sm.exe, for an NVIDIA App Smooth Motion profile (off here:
 #                measurements are of real frames).
 # -Mine          this PC's own switches on top (thread counts for 16 threads, wide indirect
@@ -19,7 +23,8 @@
 param(
     [string]$Exe = '',
     [switch]$SeriesX,
-    [ValidateSet('', '2160', '1440', '1080', '720', '540', '480')][string]$Resolution = '',
+    [ValidateSet('', '2160', '1440', '1080')][string]$Output = '',
+    [ValidateSet('', '2160', '1440', '1080', '900', '810', '720', '540', '480')][string]$Resolution = '',
     [switch]$Quality,
     [switch]$RayTracing,
     [switch]$SmoothMotion,
@@ -103,11 +108,37 @@ if ($true) {
     # Dynamic descriptor slots given back as soon as a submission has run (draw.rs
     # `slots_at_landing`): on Series X at full size, 0 tables refused against 3,000 a frame.
     $tuned.VICTORY_SLOTS_AT_LANDING = '1'
+    # Ported from Belobug/VIctory-Belobug-AMD and verified on RTX 5070 (2026-11-27):
+    # - Port 2 (VICTORY_PORT_DESCRIPTORS=1): patches the title's 6 descriptor-table stores;
+    #   heap sync drops 9.6 -> 3.4-4.0 ms (218k -> 18k slots scanned, 0.00 ms wait).
+    # - Port 7 (VICTORY_PORT_JOURNAL=1): triggers heap sync at title submit; submit wait 2.3 -> 0.00 ms.
+    # - VICTORY_FRAME_INTERVAL_MS=16.667: unlocks 60 fps in menus/videos and lifts the 30 fps ceiling.
+    # Note: VICTORY_RESIDENCY=1 (-2.7 GB private RAM) is available via -Env 'VICTORY_RESIDENCY=1',
+    # kept OFF by default because on a 2 GB auto pagefile available commit dips under 1 GiB and can
+    # defer ped textures (black triangles on shirt) and churn upload buffers; turn it ON once pagefile >= 16 GB.
+    # Note: VICTORY_PORT_CONSTANTS=1 (Port 1) and VICTORY_PORT_CBV=1 (Port 5) stay OFF on discrete NVIDIA GPUs
+    # because placing the 185 MB heap in system RAM over PCIe increased RTX 5070 GPU time from 28 -> 114 ms (9 fps).
+    # VICTORY_UP_QUEUE=1 also stays OFF by default (+0.8 ms overhead on RTX 5070).
+    if (-not $Safe) {
+        $tuned.VICTORY_PORT_DESCRIPTORS = '1'
+        $tuned.VICTORY_PORT_JOURNAL = '1'
+    }
+    $tuned.VICTORY_FRAME_INTERVAL_MS = '16.667'
 }
 # Copies of title buffers from 64 KiB up in the card's memory (default 1 MiB): the prison,
 # ~4.4k draws, 18-19 fps -> 25-26 fps, picture right (runs 20261126-1704/1712).
 # -Env 'VICTORY_CARD_BUFFERS_MIN_KB=1024' is the old size.
 $tuned.VICTORY_CARD_BUFFERS_MIN_KB = '64'
+# Series X output resolution patching (resolution.rs, Belobug): default to 1920x1080 output on -SeriesX
+# so Series X runs at 23-28 fps instead of 4K's 7 fps. Pass -Output 2160 for native 4K output.
+if ($SeriesX -and -not $Old) {
+    $outHeight = if ($Output) { [int]$Output } else { 1080 }
+    if ($outHeight -eq 1080) { $tuned.VICTORY_OUTPUT = '1920x1080' }
+    elseif ($outHeight -eq 1440) { $tuned.VICTORY_OUTPUT = '2560x1440' }
+    $renderH = if ($Resolution) { [int]$Resolution } elseif ($outHeight -eq 1080) { 810 } else { [int]($outHeight / 2) }
+    if ($renderH -gt $outHeight) { $renderH = $outHeight }
+    $tuned.VICTORY_RENDER_SCALE = ($renderH / $outHeight).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
+}
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 # Every run's log kept in logs\, for measuring (crates\victory-core\src\logging.rs).
 $logs = Join-Path $PSScriptRoot '..\logs'
@@ -115,12 +146,14 @@ New-Item -ItemType Directory -Force $logs | Out-Null
 $tuned.VICTORY_LOG_FILE = Join-Path (Resolve-Path $logs) ("run-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
 Write-Host "Log: $($tuned.VICTORY_LOG_FILE)"
 
-$ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
-$page = (Get-CimInstance Win32_PageFileUsage | Measure-Object AllocatedBaseSize -Sum).Sum / 1024
-if ($ram + $page -lt 64) {
-    Write-Host "Aviso: $ram GB de RAM + $([math]::Round($page)) GB de arquivo de paginacao; o jogo chega a 28-30 GB:"
-    Write-Host "       deixe o arquivo de paginacao fixo em 32-48 GB num SSD (sysdm.cpl > Avancado > Desempenho)."
-}
+try {
+    $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB)
+    $page = (Get-CimInstance Win32_PageFileUsage -ErrorAction Stop | Measure-Object AllocatedBaseSize -Sum).Sum / 1024
+    if ($ram + $page -lt 64) {
+        Write-Host "Aviso: $ram GB de RAM + $([math]::Round($page)) GB de arquivo de paginacao; o jogo chega a 28-30 GB:"
+        Write-Host "       deixe o arquivo de paginacao fixo em 32-48 GB num SSD (sysdm.cpl > Avancado > Desempenho)."
+    }
+} catch { }
 
 if ($Old) {
     & (Join-Path $PSScriptRoot 'play.ps1') -Exe $Exe -Safe:$Safe -RayTracing:$RayTracing -Build $Build -More $tuned
@@ -128,6 +161,12 @@ if ($Old) {
 }
 $nvidia = @{ Exe = $Exe; SeriesX = $SeriesX; Quality = $Quality; RayTracing = $RayTracing
     NoSmoothMotion = (-not $SmoothMotion); Build = $Build; More = $tuned }
-if ($Resolution) { $nvidia.Resolution = $Resolution }
-elseif (-not $SeriesX) { $nvidia.Resolution = '720' }
+if (-not $SeriesX) {
+    if ($Resolution) {
+        if ($Resolution -in @('1080', '720', '540', '480')) { $nvidia.Resolution = $Resolution }
+        else { $tuned.VICTORY_RENDER_SCALE = ([int]$Resolution / 1080).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture) }
+    } else {
+        $nvidia.Resolution = '720'
+    }
+}
 & (Join-Path $PSScriptRoot 'play-nvidia.ps1') @nvidia

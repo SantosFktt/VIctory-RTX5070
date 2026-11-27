@@ -8,9 +8,29 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-11-26 12:29.
+Última atualização: 2026-11-27 09:20.
 
-## Agora (o que está em andamento)
+## Agora (adaptação Belobug/VIctory-Belobug-AMD → RTX 5070 + Wave 2)
+
+Porte sistemático de `Belobug/VIctory-Belobug-AMD` (branch `a-publier`) adaptado e medido na RTX 5070 + Ryzen 7 9800X3D + 32 GB RAM:
+
+- **Ganhos confirmados e ligados por padrão em `scripts\play-5070.ps1`** (todos desativáveis via `-Env`):
+  - **Port 2 (`VICTORY_PORT_DESCRIPTORS=1`)** (`descriptor_sites.rs`, `port_descriptors.rs`, `descriptor.rs`, `host.rs` encadeando `titlewrite::import` → `port_descriptors::import`): intercepta os 6 stores `vmovups` do heap de descritores. Heap sync caiu de **9,60 ms (218.398 slots lidos, 3,25 ms espera) → 3,44–4,03 ms (18–19k slots, 0,00 ms espera)**.
+  - **Port 7 (`VICTORY_PORT_JOURNAL=1`)** (`port_journal.rs`, `descriptor.rs`, `queue/behind.rs`): inicia o heap sync já no submit do título. Espera `heaps_wait` no `victory-submit` caiu de **2,3 ms → 0,00–0,05 ms/frame**.
+  - **FPS destravado (`VICTORY_FRAME_INTERVAL_MS=16.667`)** (`frame_rate.rs`, `frame.rs`): menus/vídeos rodam a **60 fps (16,7 ms)** e remove o teto de 30 fps no mundo.
+  - **Resolução Series X 1080p/1440p (`VICTORY_OUTPUT=1920x1080` / `2560x1440`)** (`resolution.rs`, patches `+0x224352b` e `+0x247af25`, preservando `hooks.rs` para `VICTORY_RENDER_SCALE`): desbloqueia o perfil **Series X** em 1080p de saída (antes ~7 fps / 133 ms em 4K):
+    - **Series X 1080p nativo** (`-SeriesX -Resolution 1080`): **22,5–23 fps (44,3 ms)**, 4.988 draws, nitidez drasticamente superior ao Series S 720p (+125% pixels + LOD/iluminação Series X, 1 plano).
+    - **Series X 810p→1080p** (`-SeriesX`, padrão do `-SeriesX`): **25 fps (40,2 ms)**, +26% pixels sobre 720p + qualidade Series X.
+    - **Series S 720p** (padrão do `play-5070.ps1`): **28,4–29 fps (34,6–35,2 ms)**, submit CPU caiu de **31,4 ms → 22,8–24,5 ms** (-7 a -8,6 ms CPU; GPU 88% ocupada, agora limitado pela GPU em ~31 ms).
+  - **Correções gráficas (Wave 2)**:
+    - **Prelude Texture Upload (`VICTORY_PRELUDE_TEXTURES=1`, padrão ON)** (`texture.rs`, `host.rs`): grava `CopyTextureRegion` no prelude após `staging.refresh()`, eliminando atraso de 1 frame em texturas, flicker/ghosting de cores em vídeos Bink (preservando `VICTORY_VIDEO_HOT_FRAMES=1024`) e corridas com `VICTORY_JOIN_PARTS`.
+    - **Ambient Settle (`VICTORY_AMBIENT_SETTLE=250,3`, padrão ON)** (`ambient.rs`): adaptação suave em tempo real (exp) ao entrar/sair de ambientes internos + filtro de probes magenta corrompidos + suporte a `fresh` clamp, preservando `VICTORY_AMBIENT_MOST=2` e `VICTORY_AMBIENT_AIR=1.5`.
+  - **Proteção de RAM em 32 GB (`VICTORY_RESIDENCY=1`, opcional via `-Env`)** (`residency.rs`, `pool.rs`, `draw.rs`, `host.rs`, `texture.rs`, `resource.rs`): reduziu RAM privada em **~2,7–3,1 GB** em Series X 1080p (`28,7 → 25,5 GB`, chegando a 25,8–26 fps / 38,7 ms em 810p→1080p). Mantida **desligada por padrão** porque com o pagefile automático de 2 GB do Windows o commit livre cai abaixo de 1 GiB (992 MB no Exp 6), fazendo `allow_staging_growth` adiar texturas de personagem (triângulos pretos na camisa) e gerar churn de buffers de upload; ligar com `-Env 'VICTORY_RESIDENCY=1'` após aumentar o pagefile para 32–48 GB no SSD.
+- **Testado e mantido DESLIGADO por padrão na RTX 5070 (diferença AMD × NVIDIA)**:
+  - **Port 1 (`VICTORY_PORT_CONSTANTS=1`) + Port 5 (`VICTORY_PORT_CBV=1`)** (`xmem.rs` `arrange`, `port.rs`, `port_cbv.rs`): implementados e funcionando (abriu 185 MB in-place via `OpenExistingHeapFromAddress1` e cortou submit CPU para ~18,7 ms), **mas na RTX 5070 discreta via PCIe a GPU subiu de ~28 ms → 114 ms (9 fps, 99% GPU)** porque todas as leituras do heap 32-bit atravessaram PCIe em vez de GDDR7 (na RX 7900 XTX o cache L3 de 96 MB amortecia; explica o relato de 532 ms na RTX 3090 no README do Belobug). Mantidos disponíveis via chave, desligados por padrão.
+  - **Async Copy Queue (`VICTORY_UP_QUEUE=1`)** (`host/upq.rs`): testado no Exp 5 (`11,5 submissões, 36,8 MB/frame`), aumentou `copies in card memory` de 5,8 → 6,5 ms e reduziu GPU busy de 88% → 81% na RTX 5070. Mantido opcional, desligado por padrão.
+
+## Histórico anterior (2026-11-26)
 
 - **Espera CPU↔GPU: resolvida** (o usuário aprovou atacar). No GitHub (8f5a989):
   - Diagnóstico (`card_steps.rs`, `note_behind`, linha de log "refused behind a copy at

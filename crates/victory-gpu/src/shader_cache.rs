@@ -68,6 +68,8 @@ fn build() -> [u8; 32] {
             "VICTORY_NAN_SCRUB",
             // LOCAL (fxceless #1216): constant buffer slots marked.
             "VICTORY_CONSTANT_MARKS",
+            // Renderer port #5: constant buffers read as raw bytes.
+            "VICTORY_PORT_CBV",
             "VICTORY_WAVE_WIDE",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",

@@ -168,6 +168,44 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
+    // descriptor records tell the layer their slots.
+    #[cfg(windows)]
+    if execute && victory_hle::port_descriptors::on() {
+        use victory_loader::descriptor_sites::{Hooked, SITES, apply};
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, nothing of it has run yet, and the
+        // marks are a static.
+        let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
+        let patched = done.iter().filter(|d| **d == Hooked::Done).count();
+        println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
+        victory_hle::port_descriptors::hooked(image.base(), size, patched);
+    }
+    // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
+    // clock ticks at that interval (victory-gpu), and the title is given
+    // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
+    // overrides it; `off` leaves the title alone).
+    #[cfg(windows)]
+    if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
+        use victory_loader::frame_rate::{Patched, SITES, apply, title_rate};
+        let override_rate = std::env::var("VICTORY_TITLE_FPS").ok();
+        if let Some(rate) = title_rate(ms, override_rate.as_deref()) {
+            let size = image.info().size_of_image as usize;
+            // SAFETY: the image stays mapped, and nothing of it has run yet.
+            let done = unsafe { apply(image.base(), size, rate, &SITES) };
+            let patched = done.iter().filter(|d| **d == Patched::Done).count();
+            println!("frame rate: {patched} of {} reads of the title's frame rate patched to {rate}", SITES.len());
+        } else {
+            println!("frame rate: the title's own rate kept (VICTORY_TITLE_FPS={:?})", override_rate.as_deref().unwrap_or(""));
+        }
+    }
+    // Output size / upscaler (VICTORY_OUTPUT, VICTORY_FFX_SCALE, VICTORY_UPSCALER).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped, and nothing of it has run yet.
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
