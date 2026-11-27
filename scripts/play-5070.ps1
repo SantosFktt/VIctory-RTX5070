@@ -184,6 +184,11 @@ $tuned.VICTORY_SHAPE_NORM = '1'
 # 1:1 on the 1920x1080 screen instead of 1813x1020 in a bordered window (run-20261127-172307: sharp,
 # same fps). Alt+F4 or the taskbar closes it. -Env 'VICTORY_WINDOW_FULL=0' is the bordered window.
 $tuned.VICTORY_WINDOW_FULL = '1'
+# Pieces of card copies fetched while a later flight was writing them (host/torn.rs): 5-10 a frame of
+# ~900 came down torn (run-20261127-190045), went into title memory and the CPU side, and could go back
+# up over the right bytes. The check re-fetches them until they come down whole; no fps cost measured
+# (34.3 fps / 31.1 ms against 33.5-33.9 / 31-32.6). -Env 'VICTORY_FETCH_CHECK=0' turns it off.
+$tuned.VICTORY_FETCH_CHECK = '1'
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 # Every run's log kept in logs\, for measuring (crates\victory-core\src\logging.rs).
 $logs = Join-Path $PSScriptRoot '..\logs'

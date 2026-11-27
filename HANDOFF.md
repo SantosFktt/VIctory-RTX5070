@@ -185,6 +185,40 @@ Usuário aprovou a ordem ("Sim, começa").
   contadores por motivo de comparação.
 - CPU em ação: precisa do usuário jogando + `VICTORY_REFRESH_SPLIT=1`.
 
+### Glitches visuais (deformações que vêm e voltam) — em andamento (27/11, pedido do usuário)
+- Conhecido no README: "Stretched bodies that jump" → `-Quality` (`RELAY=1`, `CARD_STEPS=0`), ~7 fps.
+- Prints em sequência (scratchpad `burst.ps1`, 1 a cada ~0,6 s, prisão): nada visível em 64 — glitch de 1
+  frame quase não cai em print. Evidência pelo log com **`VICTORY_UPCOPY_CHECK=1`** (`host/upcheck.rs`:
+  compara na placa se um envio põe valor mais velho sobre palavra que a GPU escreveu):
+  | rodada | chaves | checagens c/ valor velho | palavras |
+  |---|---|---|---|
+  | `180518` | padrão (`RELAY=2`, `CARD_STEPS=2`) | 76/226 (34%) | 5,8 M |
+  | `182107` | padrão (repetição) | 95/244 (39%) | 10,1 M |
+  | `182617` | `CARD_STEPS=1` | 41/240 (17%) | 1,9 M |
+  | `181557` | `CARD_STEPS=0` (relay 2) | 0/234 | 0 |
+  | `181045` | `RELAY=1;CARD_STEPS=0` | 0/232 | 0 |
+- Ex.: buffer `0xac6160000+0x3200000` (50 MB): 163.152 palavras (floats, cara de vértice) sobrescritas
+  num frame, "declared; last fetched 0 frames ago". **Causa: os card steps (estágios 1 e 2)**, não o relay.
+  ~~Hipótese: card steps mandam bytes velhos.~~ **ERRADA — era defeito da sonda.** O `upcheck::note` registrava
+  a página inteira nos caminhos `merge_under_writes` (2 lugares) e `take`, mas só as *runs* sobem (o
+  `card_dirty`/`joined_in_place` só junta faixas que se tocam): palavras que um voo escreveu na placa e que
+  nenhum envio toca eram contadas como "sobrescritas" (todas as acusadas eram "declared"). Corrigido
+  (`shadow.rs`: note por run). Com a sonda certa, padrão (`run-20261127-185503`): **0/230**.
+- Outros testes desta linha (sonda velha, então só servem de comparação entre si): `CARD_STEPS_FAST=0`
+  39%, `FORWARD_PLACED=0;PLACED_ORDER=0` 43%. **`CARD_STEPS=0` custa 33,5 → 22,3 fps** (`183225`): não usar.
+- **Buscas rasgadas (`host/torn.rs`, `VICTORY_FETCH_CHECK=1`)** — `run-20261127-190045`: de ~700–980
+  pedaços buscados/frame, **5–10 desceram rasgados** (não eram o que o voo terminou; com `RELAY_COPY=1` a
+  busca roda ao lado das submissões seguintes) e vieram inteiros ao rebuscar. Sem a checagem esses bytes
+  ficam na memória do jogo e no lado da CPU e podem subir de volta por cima dos certos (glitch que volta
+  ao normal). Custo: nenhum medido (34,3 fps / 31,1 ms). **Ligado por padrão no `play-5070.ps1`.**
+  Ainda não provado que é o glitch que o usuário vê (precisa do olho dele).
+- Em repouso (`UPCOPY_CHECK`), 58–80 pedaços divergem, todos de **um buffer `0xaf3f20000+0x800000`**: placa
+  com dados, CPU/jogo com 0, "no shader was declared to write the buffer" → um shader escreve por view não
+  declarada. Não muda com `FETCH_CHECK`. A investigar (qual shader; se o jogo lê isso na CPU).
+- Outro suspeito que entrou em 27/11: `VICTORY_WAVE_LDS_LOOSE=1` (aproximação em 28 compute: partículas,
+  `vfx_triangleClip`, água). Teste visual: `-Env 'VICTORY_WAVE_LDS_LOOSE=0'` (água/partículas podem sumir).
+- Sonda `upcheck` corrigida (note por run) fica no código.
+
 ## Resumo do plano do Antigravity (fechado em 27/11)
 - Fase 0 + DPI: **feito** (−1,0 a −1,4 GB privada, janela 1813x1020). Commit 42da124.
 - 1A shapes: **feito** (vazamento parou; teto não é mais atingido). Commit 4123627.

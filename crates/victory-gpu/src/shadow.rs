@@ -4017,7 +4017,13 @@ impl Shadow {
                     held[r..r + m].copy_from_slice(&title[r..r + m]);
                 }
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at, &was, held);
+                    // Only the runs go up: the words between them may be
+                    // ones a flight wrote on the card (this is the path for
+                    // ranges under flights' writes), which no send touches.
+                    for &(r, m1) in &runs {
+                        let (r, m) = (r as usize, m1 as usize + 1);
+                        crate::host::upcheck::note(self.id, at + r, &was[r..r + m], &held[r..r + m]);
+                    }
                 }
                 return Ok(Some(runs));
             }
@@ -4078,7 +4084,10 @@ impl Shadow {
                     held[r..r + m].copy_from_slice(&title[r..r + m]);
                 }
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at, &was, held);
+                    // Only the runs go up (see above).
+                    for &(r, m) in &runs {
+                        crate::host::upcheck::note(self.id, at + r, &was[r..r + m], &held[r..r + m]);
+                    }
                 }
                 return Ok(Some(runs));
             }
@@ -4576,7 +4585,10 @@ impl Shadow {
                 }
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
+                    // Only the runs are marked to go up.
+                    for &(a, len) in &runs {
+                        crate::host::upcheck::note(self.id, at - start + a, &was[a..a + len], &held[a..a + len]);
+                    }
                 }
                 SEND[0].fetch_add(n as u64, Ordering::Relaxed);
                 if runs.is_empty() {
