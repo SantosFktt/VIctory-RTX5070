@@ -326,6 +326,81 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
 }
 
+/// Patches the retail 1.0.2.1 binary so the upscaler picker always selects
+/// renderer 7 (`amd_fidelityfx_loader_xbox.dll`), skips native 1:1 bypass, and
+/// reads `render_scale` from inline constant bytes — used for PC DLSS 4 across
+/// any output size (`VICTORY_OUTPUT` or stock 4K).
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its
+/// code yet.
+#[cfg(windows)]
+pub unsafe fn apply_dlss(base: usize, size: usize, quality_mode: u8, render_scale: f32) -> usize {
+    const PICKER_7: Site = Site {
+        at: 0x007e_9421,
+        bytes: &[0xb8, 6, 0, 0, 0, 0x0f, 0x45, 0xc1],
+        what: "DLSS renderer selector (always 7)",
+    };
+    const SCALE_MODE: Site = Site {
+        at: 0x028e_f69a,
+        bytes: &[0x0f, 0xb6, 0xc0, 0x41, 0x89, 0x86, 0x90, 0, 0, 0, 0x84, 0xc0, 0x75, 0x0a],
+        what: "DLSS quality mode & scaled branch",
+    };
+    const SCALE_CONST: Site = Site {
+        at: 0x028e_f6a8,
+        bytes: &[
+            0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03, 0xeb, 0x08,
+            0xc5, 0xfa, 0x10, 0x05, 0xa2, 0xe2, 0x86, 0x03,
+        ],
+        what: "DLSS render scale constant",
+    };
+    let mode_code = dlss_mode_code(quality_mode);
+    let const_code = dlss_scale_code(render_scale);
+    let sites = [
+        (&PICKER_7, [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90].to_vec(), "renderer=7".to_string()),
+        (&SCALE_MODE, mode_code.to_vec(), format!("mode={quality_mode}")),
+        (&SCALE_CONST, const_code.to_vec(), format!("{render_scale:.4}")),
+    ];
+    let mut patched = 0usize;
+    for (site, code, value) in &sites {
+        // SAFETY: forwarded from caller's contract.
+        let done = unsafe { write(base, size, site, code) };
+        let offset = format!("{:#x}", site.at);
+        match done {
+            Patched::Done => {
+                patched += 1;
+                tracing::info!(site = %offset, what = site.what, value, "resolution: patched");
+            }
+            Patched::Differs => tracing::warn!(site = %offset, what = site.what, "resolution: not patched, bytes differ"),
+            Patched::Failed(why) => tracing::warn!(site = %offset, what = site.what, why, "resolution: not patched"),
+        }
+    }
+    patched
+}
+
+/// Machine code for `SCALE_MODE`: sets `[r14 + 0x90] = quality_mode` and jumps
+/// unconditionally (`eb 0a`) to `SCALE_CONST + 10` (`vmovss xmm0, [rip+disp]`).
+pub fn dlss_mode_code(quality_mode: u8) -> [u8; 14] {
+    [
+        0xb8, quality_mode, 0, 0, 0,
+        0x41, 0x89, 0x86, 0x90, 0, 0, 0,
+        0xeb, 0x0a,
+    ]
+}
+
+/// Machine code for `SCALE_CONST`: stashes `scale` in the skipped 4 bytes at
+/// `+4..+8` (`0x028e_f6ac`) and points the `vmovss xmm0, [rip+disp]` at
+/// `+10..+18` to `-14` (`0x028e_f6ac - 0x028e_f6ba`).
+pub fn dlss_scale_code(scale: f32) -> [u8; 18] {
+    let mut code = [
+        0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03, 0xeb, 0x08,
+        0xc5, 0xfa, 0x10, 0x05, 0xa2, 0xe2, 0x86, 0x03,
+    ];
+    code[4..8].copy_from_slice(&scale.to_le_bytes());
+    code[14..18].copy_from_slice(&(-14_i32).to_le_bytes());
+    code
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +478,18 @@ mod tests {
         assert!(changed.iter().all(|&i| (0x2c..0x30).contains(&i) || (0x36..0x3a).contains(&i) || (0x64..0x68).contains(&i)));
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
         assert_eq!(pool_check_code(), [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]);
+    }
+
+    #[test]
+    fn dlss_scale_patch_places_float_and_pc_relative_disp() {
+        let code = dlss_scale_code(0.75);
+        assert_eq!(&code[4..8], &0.75f32.to_le_bytes());
+        assert_eq!(&code[10..14], &[0xc5, 0xfa, 0x10, 0x05]);
+        let disp = i32::from_le_bytes(code[14..18].try_into().unwrap());
+        assert_eq!(18i32 + disp, 4);
+        let mode = dlss_mode_code(2);
+        assert_eq!(mode[1], 2);
+        assert_eq!(&mode[12..14], &[0xeb, 0x0a]);
     }
 
     #[cfg(windows)]

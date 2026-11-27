@@ -8,7 +8,24 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-11-27 09:20.
+Última atualização: 2026-11-27 10:45.
+
+## DLSS 4 Super Resolution + anti-stutter de shaders (2026-11-27)
+
+- **Ponte pura em Rust para NVIDIA DLSS 4 (`VICTORY_DLSS`)**:
+  - `crates\victory-hle\src\modules\dlss.rs`: implementa `amd_fidelityfx_loader_xbox.dll` (`ffxCreateContext`, `ffxDestroyContext`, `ffxConfigure`, `ffxQuery`, `ffxDispatch`) sobre `_nvngx.dll` + `nvngx_dlss.dll` (`v310.9.16.0`, **Transformer Preset K (`11`)**). Modos: `dlaa`, `quality`, `balanced`, `performance`, `ultra-performance`; chaves extras `VICTORY_DLSS_DIR`, `VICTORY_DLSS_SCALE`, `VICTORY_DLSS_PRESET`, `VICTORY_DLSS_SHARPNESS`, `VICTORY_DLSS_JITTER_SIGN`, `VICTORY_DLSS_MV_SIGN`.
+  - `crates\victory-gpu\src\external.rs` + `list\thin.rs` (`for_external` / `waiting_for_back`) + `draw.rs` (`external_compute`) + `list.rs` (`with_state`): permite que a DLL nativa da NVIDIA grave direto na command list do host entre barreiras/heaps rastreados.
+  - `crates\victory-loader\src\resolution.rs` (`apply_dlss`) + `hooks.rs` + `apps\victory\src\run.rs`: fixa o seletor em `renderer=7`, desativa o bypass 1:1 e injeta a escala configurada sem conflitar com `VICTORY_RENDER_SCALE`.
+  - Integrado em `scripts\play-5070.ps1` via `-Dlss <modo>` e `-DlssDir <pasta>` (pula `VICTORY_RENDER_SCALE` conflitante e força `VICTORY_OWN_UPSCALER=0`).
+- **Teste ao vivo na RTX 5070 (`ngx_d3d12_parameter_vtable_and_dlss_lifecycle`)**: verificou toda a vtable MSVC x64 de `NVSDK_NGX_Parameter`, `NVSDK_NGX_D3D12_Init_Ext`, `CreateFeature(SuperSampling)` e `EvaluateFeature` com execução real na RTX 5070 (`NGX_SUCCESS = 1`, zero erros).
+- **Medição ao vivo no jogo — Series X 1080p + DLSS 4 Quality (`720p -> 1080p`, Preset K, build `diag`, `logs\run-20261127-103003.log`)**:
+  - **Estabilidade**: 0 erros NGX/DLSS (`formats=[10, 19, 34, 0, 0, 0, 10]`, `dlss_flags=0x4b`), 0 device loss em ~8 min de sessão.
+  - **Desempenho**: **24,5–24,9 fps** em cenas médias (~5,3k draws), **27,2–27,6 fps** em câmeras mais leves (~4,1k draws), **22,0–23,7 fps** em cenas carregadas (~6,8k draws); GPU 71–93% ocupada, CPU `preparing` 22,5–30,4 ms no `diag`.
+  - **Qualidade visual**: usuário confirmou bordas, texturas e cabelo nítidos e fiéis ao jogo com sinais padrão (`+1/+1`).
+- **Correção anti-travamento de shaders (`VICTORY_PIPELINE_WAIT_MS=8`)**:
+  - No log `run-20261127-103003.log`, `play-nvidia.ps1` forçava `VICTORY_PIPELINE_WAIT_MS=10000`, causando engasgos de 30–90 ms e até **1.192 ms (`2,7 fps`)** ao compilar os 3.412 shaders novos sob demanda. `scripts\play-5070.ps1` agora define `VICTORY_PIPELINE_WAIT_MS=8` (compilação assíncrona pelos 8 workers, mantendo `VICTORY_SCREEN_WAIT_MS=10000` para passes únicos de tela/iluminação).
+- **Próximo alvo investigado (bugs gráficos de reflexão / debaixo d'água / iluminação)**:
+  - Além do Ray Tracing desligado (`VICTORY_BVH_MISS=1` + `rt_off_hashes.txt`), **8 compute shaders foram recusados pela RTX 5070 (`0x80070057`)** em `run-20261127-103003.log` (`2da4beb386509b77`, `369cbe906ea72764`, `2cc4c197ee29e291`, `02384a60fda6f2d0` descartado todo frame, `6b82bc7d22016cb5`, `6f225b641c5b0708`, `5dc3b25986622949`, e `926c46bab3b86bd6` ao entrar em reflexos/água) — relacionados a shaders wave64 rodados em waves de 32 lanes; `Belobug/VIctory-Belobug-AMD` adicionou 6 passes wave64→wave32 (`VICTORY_LDS_FLAGS`, `partial_active`, `lane_uniform`, `VICTORY_WAVE_DEEP_SKIPS`, `with_mask_ops_on_numbers`) + `TRANSLATOR_VERSION` no cache de shaders.
 
 ## Agora (adaptação Belobug/VIctory-Belobug-AMD → RTX 5070 + Wave 2)
 

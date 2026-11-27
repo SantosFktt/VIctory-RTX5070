@@ -53,6 +53,8 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    #[cfg(windows)]
+    let dlss_preset = victory_hle::modules::dlss::requested().map_err(anyhow::Error::msg)?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -78,6 +80,22 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
+    #[cfg(windows)]
+    if let Some(preset) = dlss_preset {
+        let dlss_dir = victory_hle::modules::dlss::resolve_dlss_dir().context(
+            "VICTORY_DLSS requires nvngx_dlss.dll: set VICTORY_DLSS_DIR to its folder",
+        )?;
+        let dlss_data = cfg.cache_subdir("dlss")?;
+        victory_hle::modules::dlss::enable(&dlss_dir, preset, &dlss_data)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("initializing DLSS 4 from {}", dlss_dir.display()))?;
+        println!(
+            "dlss           {} (scale {:.4}, from {})",
+            preset.name(),
+            preset.effective_scale(),
+            dlss_dir.display()
+        );
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
@@ -203,6 +221,22 @@ pub fn run(
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
+        if let Some(preset) = dlss_preset {
+            // SAFETY: the image stays mapped, and nothing of it has run yet.
+            let patched = unsafe {
+                victory_loader::resolution::apply_dlss(
+                    image.base(),
+                    size,
+                    preset.ffx_mode(),
+                    preset.effective_scale(),
+                )
+            };
+            println!(
+                "dlss           patched {patched} of 3 upscaler sites (mode {}, scale {:.4})",
+                preset.ffx_mode(),
+                preset.effective_scale()
+            );
+        }
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }

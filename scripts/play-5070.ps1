@@ -6,13 +6,18 @@
 # measured on the same card and processor): Series S profile, rendered at 720p (the highest
 # stable Series S render scale, +78% pixels over 540p) and upscaled by the title's own upscaler,
 # ray tracing mostly off. Pass -Resolution 540 for the old 540p scale.
-# -SeriesX / -Output / -Resolution / -Quality / -RayTracing:
+# -SeriesX / -Output / -Resolution / -Dlss / -DlssDir / -Quality / -RayTracing:
 #   (default)                       Series S 720p->1080p (~28-30 fps, lowest RAM, 60 fps menus)
 #   -Resolution 540                 Series S 540p->1080p (30+ fps unlocked)
 #   -SeriesX                        Series X 810p->1080p via VICTORY_OUTPUT=1920x1080 (~25 fps, full Series X quality)
+#   -SeriesX -Dlss quality          Series X 720p->1080p via NVIDIA DLSS 4 Preset K (~24-28 fps)
+#   -SeriesX -Dlss balanced -Build diag-zen5  Series X 636p->1080p DLSS 4 Preset K (Zen 5 build)
 #   -SeriesX -Resolution 720        Series X 720p->1080p (~27-28 fps, full Series X quality)
 #   -SeriesX -Resolution 1080       Series X native 1080p (~23 fps, sharpest 1080p)
 #   -SeriesX -Output 1440 -Resolution 1080  Series X 1080p->1440p via VICTORY_OUTPUT=2560x1440
+#   -Dlss <mode> -DlssDir <dir>     Uses nvngx_dlss.dll (Preset K) in place of console FidelityFX.
+#   Sets VICTORY_PIPELINE_WAIT_MS=8 for async shader compilation without multi-second stalls
+#   (VICTORY_SCREEN_WAIT_MS stays 10000 for one-off lighting/screen passes).
 # -SmoothMotion  the copy victory_sm.exe, for an NVIDIA App Smooth Motion profile (off here:
 #                measurements are of real frames).
 # -Mine          this PC's own switches on top (thread counts for 16 threads, wide indirect
@@ -25,6 +30,8 @@ param(
     [switch]$SeriesX,
     [ValidateSet('', '2160', '1440', '1080')][string]$Output = '',
     [ValidateSet('', '2160', '1440', '1080', '900', '810', '720', '540', '480')][string]$Resolution = '',
+    [ValidateSet('', 'dlaa', 'quality', 'balanced', 'performance', 'ultra-performance')][string]$Dlss = '',
+    [string]$DlssDir = '',
     [switch]$Quality,
     [switch]$RayTracing,
     [switch]$SmoothMotion,
@@ -124,6 +131,10 @@ if ($true) {
         $tuned.VICTORY_PORT_JOURNAL = '1'
     }
     $tuned.VICTORY_FRAME_INTERVAL_MS = '16.667'
+    # Avoid up to 1.2s freezes while compiling shaders on the fly (play-nvidia.ps1 defaults this
+    # to 10000 ms; VICTORY_SCREEN_WAIT_MS stays 10000 for one-off screen/lighting passes). Override
+    # with -Env 'VICTORY_PIPELINE_WAIT_MS=10000' if needed.
+    $tuned.VICTORY_PIPELINE_WAIT_MS = '8'
 }
 # Copies of title buffers from 64 KiB up in the card's memory (default 1 MiB): the prison,
 # ~4.4k draws, 18-19 fps -> 25-26 fps, picture right (runs 20261126-1704/1712).
@@ -135,9 +146,16 @@ if ($SeriesX -and -not $Old) {
     $outHeight = if ($Output) { [int]$Output } else { 1080 }
     if ($outHeight -eq 1080) { $tuned.VICTORY_OUTPUT = '1920x1080' }
     elseif ($outHeight -eq 1440) { $tuned.VICTORY_OUTPUT = '2560x1440' }
-    $renderH = if ($Resolution) { [int]$Resolution } elseif ($outHeight -eq 1080) { 810 } else { [int]($outHeight / 2) }
-    if ($renderH -gt $outHeight) { $renderH = $outHeight }
-    $tuned.VICTORY_RENDER_SCALE = ($renderH / $outHeight).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
+    if (-not $Dlss) {
+        $renderH = if ($Resolution) { [int]$Resolution } elseif ($outHeight -eq 1080) { 810 } else { [int]($outHeight / 2) }
+        if ($renderH -gt $outHeight) { $renderH = $outHeight }
+        $tuned.VICTORY_RENDER_SCALE = ($renderH / $outHeight).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
+    }
+}
+if ($Dlss) {
+    $tuned.VICTORY_DLSS = $Dlss
+    $tuned.VICTORY_OWN_UPSCALER = '0'
+    if ($DlssDir) { $tuned.VICTORY_DLSS_DIR = $DlssDir }
 }
 foreach ($k in $More.Keys) { $tuned[$k] = $More[$k] }
 # Every run's log kept in logs\, for measuring (crates\victory-core\src\logging.rs).
@@ -161,7 +179,7 @@ if ($Old) {
 }
 $nvidia = @{ Exe = $Exe; SeriesX = $SeriesX; Quality = $Quality; RayTracing = $RayTracing
     NoSmoothMotion = (-not $SmoothMotion); Build = $Build; More = $tuned }
-if (-not $SeriesX) {
+if (-not $SeriesX -and -not $Dlss) {
     if ($Resolution) {
         if ($Resolution -in @('1080', '720', '540', '480')) { $nvidia.Resolution = $Resolution }
         else { $tuned.VICTORY_RENDER_SCALE = ([int]$Resolution / 1080).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture) }

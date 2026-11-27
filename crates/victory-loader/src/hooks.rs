@@ -162,6 +162,12 @@ fn parse_scale(text: &str) -> Option<f32> {
 /// # Safety
 /// As `disarm_watchdog`.
 pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usize {
+    if std::env::var("VICTORY_DLSS").is_ok_and(|v| {
+        let t = v.trim();
+        !t.is_empty() && t != "0"
+    }) {
+        return 0;
+    }
     let scale = std::env::var(RENDER_SCALE_ENV).ok();
     let own = std::env::var_os(OWN_UPSCALER_ENV).is_some_and(|v| v != "0");
     if scale.is_none() && !own {
