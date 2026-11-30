@@ -49,7 +49,7 @@ use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
 use windows::core::Interface;
 
 use crate::host::HostList;
@@ -607,6 +607,10 @@ pub(crate) struct State {
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
+    /// The formats of the bound render target views, slot by slot
+    /// (`target_count` of them), for [`crate::pipeline::host_pipeline_for_targets`].
+    target_formats: [DXGI_FORMAT; 8],
+    target_count: usize,
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
@@ -1906,6 +1910,7 @@ impl State {
         self.vertex = Default::default();
         self.index = IndexView::default();
         self.targets.clear();
+        self.target_count = 0;
         self.depth = 0;
         self.depth_state = 0;
         self.targets_synced = false;
@@ -2100,6 +2105,7 @@ impl State {
         self.targets_synced = false;
         self.last_depth_state = 0;
         self.targets.clear();
+        self.target_count = 0;
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
         for &h in handles {
@@ -2131,6 +2137,15 @@ impl State {
             crate::capture::note_target(record.resource);
             views.push((Some(texture), record.desc()));
             keys.push((texture.as_raw() as usize, record.key()));
+        }
+        for (slot, &(texture, ref desc)) in views.iter().enumerate().take(8) {
+            let format = match desc.as_ref().map(|d| d.Format) {
+                Some(f) if f != DXGI_FORMAT_UNKNOWN => f,
+                // SAFETY: a plain query on a live texture.
+                _ => texture.map_or(DXGI_FORMAT_UNKNOWN, |t| unsafe { t.GetDesc() }.Format),
+            };
+            self.target_formats[slot] = format;
+            self.target_count = slot + 1;
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -2514,7 +2529,14 @@ impl State {
             .pixel_mask()
             .filter(|_| sample_mask_on())
             .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
-        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
+        // Bound targets of other formats than the pipeline names: the one
+        // made for them, once made (the plain one meanwhile).
+        let retargeted = if masked.is_none() {
+            crate::pipeline::host_pipeline_for_targets(self.pipeline as This, &self.target_formats[..self.target_count])
+        } else {
+            None
+        };
+        let Some(p) = masked.or(retargeted).or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             return false;
         };
         if p.compute || p.mesh != mesh {

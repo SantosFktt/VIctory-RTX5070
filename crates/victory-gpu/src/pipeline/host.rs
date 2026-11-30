@@ -122,6 +122,31 @@ impl Default for GraphicsState {
     }
 }
 
+/// The title pipeline's render target formats `targets` with the formats of
+/// the views a draw has bound (`bound`, slot by slot) wherever both name a
+/// format and they differ; `None` when none differ.
+///
+/// The console's colour block writes in the bound view's format whatever
+/// the pipeline says (the pixel shader exports 32-bit floats: compressed
+/// exports are not translated), and titles do bind targets of other formats
+/// under a pipeline: the boat scene draws into `R11G11B10_FLOAT` with a
+/// pipeline made for `R10G10B10A2_UNORM` (~43 draws in 15 minutes, the D3D12
+/// debug layer's id 613, 2026-11-30). On the host that draw is undefined: the
+/// driver may convert the output for the pipeline's format, clamping what a
+/// float target would keep above 1.
+pub(crate) fn retargeted(targets: &D3D12_RT_FORMAT_ARRAY, bound: &[DXGI_FORMAT]) -> Option<D3D12_RT_FORMAT_ARRAY> {
+    let count = (targets.NumRenderTargets as usize).min(8);
+    let mut host = *targets;
+    let mut changed = false;
+    for (slot, &view) in host.RTFormats[..count].iter_mut().zip(bound) {
+        if *slot != DXGI_FORMAT_UNKNOWN && view != DXGI_FORMAT_UNKNOWN && *slot != view {
+            *slot = view;
+            changed = true;
+        }
+    }
+    changed.then_some(host)
+}
+
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(
@@ -1507,6 +1532,21 @@ mod tests {
             t.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
         }
         b
+    }
+
+    #[test]
+    fn bound_targets_of_other_formats_retarget_only_their_slots() {
+        let pipeline = targets(&[DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM]);
+        assert!(retargeted(&pipeline, &[DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM]).is_none());
+        // A slot the draw left unbound, or one the pipeline does not write, stays.
+        assert!(retargeted(&pipeline, &[DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_UNORM]).is_none());
+        let host = retargeted(&pipeline, &[DXGI_FORMAT_R11G11B10_FLOAT]).unwrap();
+        assert_eq!(host.NumRenderTargets, 2);
+        assert_eq!(host.RTFormats[0], DXGI_FORMAT_R11G11B10_FLOAT);
+        assert_eq!(host.RTFormats[1], DXGI_FORMAT_R8G8B8A8_UNORM);
+        // Views past the pipeline's targets are not its business.
+        let one = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
+        assert!(retargeted(&one, &[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_FLOAT]).is_none());
     }
 
     #[test]

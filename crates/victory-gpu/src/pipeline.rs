@@ -520,6 +520,12 @@ struct Pipeline {
     /// `None` without a pixel shader.
     #[cfg(windows)]
     masked: OnceLock<Option<Arc<make::Pending>>>,
+    /// The host pipeline made for the render target formats a draw bound
+    /// where they are not the ones the title's pipeline names (the formats,
+    /// and what it is made from), made on the first such draw
+    /// ([`host_pipeline_for_targets`]).
+    #[cfg(windows)]
+    retargeted: OnceLock<Option<(windows::Win32::Graphics::Direct3D12::D3D12_RT_FORMAT_ARRAY, Arc<make::Pending>)>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -588,6 +594,43 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
         })
         .as_ref()?;
     make::made_or_start(masked)
+}
+
+/// The host pipeline of a title pipeline for a draw whose bound render
+/// targets (`formats`, slot by slot) are not of the formats the pipeline
+/// names: made with the bound ones ([`host::retargeted`]). `None` when they
+/// match, while it is being made (the draw takes [`host_pipeline`]
+/// meanwhile), or when an earlier draw had it made for other formats.
+/// `VICTORY_RETARGET=0`: never (the pipeline's own formats, as before).
+#[cfg(windows)]
+pub(crate) fn host_pipeline_for_targets<'a>(
+    this: This,
+    formats: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+) -> Option<&'a host::HostPipeline> {
+    if this.is_null() || !crate::toggled!("VICTORY_RETARGET") {
+        return None;
+    }
+    let p = pipeline(this);
+    let graphics = p.host.graphics.as_deref()?;
+    let wanted = host::retargeted(&graphics.targets, formats)?;
+    let (made_for, pending) = p
+        .retargeted
+        .get_or_init(|| {
+            let mut retargeted = Box::new(graphics.clone());
+            retargeted.targets = wanted;
+            tracing::info!(
+                shaders = ?p.shaders,
+                from = ?&graphics.targets.RTFormats[..(graphics.targets.NumRenderTargets as usize).min(8)],
+                to = ?formats,
+                "a pipeline drawn into targets of other formats gets one made for them (VICTORY_RETARGET)"
+            );
+            Some((wanted, Arc::new(make::Pending::new(p.shaders.clone(), Some(retargeted)))))
+        })
+        .as_ref()?;
+    if made_for.RTFormats != wanted.RTFormats {
+        return None;
+    }
+    make::made_or_start(pending)
 }
 
 /// Whether one of the containers of the title pipeline `this` is one `f`
@@ -741,6 +784,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         masked: OnceLock::new(),
+        #[cfg(windows)]
+        retargeted: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,

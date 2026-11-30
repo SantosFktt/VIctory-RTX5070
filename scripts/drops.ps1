@@ -10,6 +10,9 @@ param(
     [Parameter(Mandatory)][string]$Out
 )
 $root = Split-Path $PSScriptRoot -Parent
+# .NET (Bitmap.Save in shot.ps1) resolves relative paths against the process directory, not
+# PowerShell's: a relative -Out made the mid-scene shot throw, and the finally closed the game.
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 $outDir = Split-Path $Out -Parent
 if ($outDir) { New-Item -ItemType Directory -Force $outDir | Out-Null }
 function Stop-Game {
