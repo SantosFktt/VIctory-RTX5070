@@ -1468,6 +1468,33 @@ fn create() -> anyhow::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
+        // Messages the debug layer is not to keep (`VICTORY_D3D12_QUIET`,
+        // ids separated by commas; default 538,1380). In the boat scene
+        // (2026-11-30) it kept ~1.6 million "resource state invalid" (538)
+        // and ~37,000 "alignment cannot be 4KB" (1380) messages in five
+        // minutes: logging them slowed the run so much that it never reached
+        // the scene cut where a list fails to close, and the first "error"
+        // a failure reported was one of them, not the command at fault.
+        // `VICTORY_D3D12_QUIET=` (empty) keeps every message.
+        if let Some(queue) = &messages {
+            let quiet = std::env::var("VICTORY_D3D12_QUIET").unwrap_or_else(|_| "538,1380".into());
+            let mut ids: Vec<D3D12_MESSAGE_ID> =
+                quiet.split(',').filter_map(|id| id.trim().parse().ok()).map(D3D12_MESSAGE_ID).collect();
+            if !ids.is_empty() {
+                let filter = D3D12_INFO_QUEUE_FILTER {
+                    DenyList: D3D12_INFO_QUEUE_FILTER_DESC {
+                        NumIDs: ids.len() as u32,
+                        pIDList: ids.as_mut_ptr(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                match queue.PushStorageFilter(&filter) {
+                    Ok(()) => tracing::info!(?quiet, "debug layer messages not kept (VICTORY_D3D12_QUIET)"),
+                    Err(e) => tracing::warn!(error = %e, "the debug layer's storage filter was refused"),
+                }
+            }
+        }
         // Streamline is given the device (DLSS, `VICTORY_DLSS`); for frame
         // generation (`VICTORY_FRAMEGEN`) the direct queue is made through
         // its device proxy.
