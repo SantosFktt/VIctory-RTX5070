@@ -770,26 +770,165 @@ fn sweep() {
     {
         return;
     }
+    let mut laps = SweepLaps::new();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    laps.lap(0);
+    let pressured = crate::residency::pressured();
+    if pressured {
         if idle_reclaim() {
             crate::list::trim_idle(now);
         }
+        laps.lap(1);
         trim_spare_uploads();
-        trim_spare_chunks();
+        laps.lap(2);
+        if sweep_idle() {
+            trim_spare_chunks_idle();
+        } else {
+            trim_spare_chunks();
+        }
+        laps.lap(3);
         crate::texback::trim_read_backs();
+        laps.lap(4);
         send::trim();
+        laps.lap(5);
     }
     uav_pool::sweep_uav_spare();
+    laps.lap(6);
     let video = host().and_then(|h| h.video_memory());
     crate::pool::room(video);
+    laps.lap(7);
     memory_now(video);
+    laps.lap(8);
     crate::pipeline::trim_library();
+    laps.lap(9);
     crate::shadow::let_go_idle();
+    laps.lap(10);
     crate::texture::let_go_idle();
+    laps.lap(11);
     crate::resource::let_go_idle();
+    laps.lap(12);
+    laps.line(pressured);
+}
+
+/// The parts of a [`sweep`], timed: it runs on the submitting thread inside a frame, once a second,
+/// so what it takes is a frame that long (42–77 ms in the boat scene under memory pressure, timeline
+/// tl1 of 2026-11-30; the user's pause menu at 120 fps had one frame of 50–150 ms each second).
+/// Logged when the whole takes 8 ms or more.
+struct SweepLaps {
+    began: Instant,
+    at: Instant,
+    us: [u64; 13],
+}
+
+impl SweepLaps {
+    fn new() -> Self {
+        let now = Instant::now();
+        SweepLaps { began: now, at: now, us: [0; 13] }
+    }
+
+    fn lap(&mut self, part: usize) {
+        let now = Instant::now();
+        self.us[part] += (now - self.at).as_micros() as u64;
+        self.at = now;
+    }
+
+    fn line(&self, pressured: bool) {
+        let total = self.began.elapsed();
+        if total < Duration::from_millis(8) {
+            return;
+        }
+        let ms = |i: usize| self.us[i] as f64 / 1000.0;
+        tracing::info!(
+            "the sweep took {:.1} ms on the submitting thread (memory pressure: {pressured}, VICTORY_SWEEP_IDLE={}): \
+             residency {:.1}, idle lists {:.1}, spare copy sources {:.1}, spare chunks {:.1}, read-backs {:.1}, \
+             send buffers {:.1}, spare unordered buffers {:.1}, pool room {:.1}, memory line {:.1}, pipeline library {:.1}, \
+             copies let go {:.1}, textures let go {:.1}, resources let go {:.1}",
+            total.as_secs_f64() * 1000.0,
+            u8::from(sweep_idle()),
+            ms(0),
+            ms(1),
+            ms(2),
+            ms(3),
+            ms(4),
+            ms(5),
+            ms(6),
+            ms(7),
+            ms(8),
+            ms(9),
+            ms(10),
+            ms(11),
+            ms(12),
+        );
+        if self.us[12] >= 4_000 {
+            let r: Vec<u64> = crate::resource::LET_GO_US.iter().map(|v| v.load(Ordering::Relaxed)).collect();
+            let at = |i: usize| r[i] as f64 / 1000.0;
+            tracing::info!(
+                "of the resources let go: {:.1} ms before the table, {:.1} waiting for it, {:.1} the streamed-out look, \
+                 {:.1} the look by age and its sort ({} textures), {:.1} the main look ({}), {:.1} the dead render targets",
+                at(0),
+                at(1),
+                at(2),
+                at(3),
+                r[7],
+                at(4),
+                match r[6] {
+                    0 => "by age",
+                    8192 => "a part",
+                    _ => "all",
+                },
+                at(5),
+            );
+        }
+    }
+}
+
+/// `VICTORY_SWEEP_IDLE=1` (off by default): under memory pressure the [`sweep`] trims the spares
+/// (submissions' send buffers, scratch chunks, copy sources) by what stayed idle since the sweep
+/// before, not down to a fixed floor, and what it lets go of is destroyed on a thread of its own
+/// ([`reap`]).
+///
+/// Why: with 3 GB or less of the PC's memory free (the title holds 24 GB of a 32 GB PC) the sweep
+/// cut the send buffers to 16 MB and the chunks and copy sources to their floor every second, though
+/// every frame uses them. They were destroyed on the submitting thread (`NtGdiDdDDIDestroyAllocation2`,
+/// 3.4 % of its samples) and made again within the frame: fresh zeroed allocations, mapped there
+/// (`Lock2`, 4.7 %) and created on the list threads (1.5 % of theirs; profile p2, boat scene,
+/// 2026-11-30). In the timeline the sweep was 42 to 77 ms of a frame, once a second. What stays idle
+/// still goes, and everything goes when commit is critical, as before.
+pub(crate) fn sweep_idle() -> bool {
+    crate::asked_for!("VICTORY_SWEEP_IDLE")
+}
+
+/// Drops `object` on the reaper thread with [`sweep_idle`] (below normal priority: a destruction
+/// that takes the kernel tens of milliseconds then holds up no frame); here otherwise. For what
+/// nothing names any more (no list, no slot, no map), so when it goes does not matter.
+pub(crate) fn reap<T: 'static>(object: T) {
+    if !sweep_idle() {
+        drop(object);
+        return;
+    }
+    static REAPER: OnceLock<Option<std::sync::mpsc::Sender<Retired>>> = OnceLock::new();
+    let reaper = REAPER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Retired>();
+        std::thread::Builder::new()
+            .name("victory-reaper".into())
+            .spawn(move || {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                // SAFETY: this thread's own pseudo-handle.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                while let Ok(object) = rx.recv() {
+                    drop(object);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match reaper {
+        // (A send that fails gives the object back, dropped here.)
+        Some(tx) => drop(tx.send(Retired::Any(Box::new(object)))),
+        None => drop(object),
+    }
 }
 
 /// Once a second at info: the process's committed memory and the card's
@@ -3235,10 +3374,15 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 /// free ([`keeps_under_pressure`]); else down to a hot floor, all of them
 /// gone only when commit is critical ([`spare_trim_to`]).
 fn trim_spare_uploads() {
-    let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    let critical = crate::residency::critical_commit();
+    let most = spare_trim_to(keeps_under_pressure(), critical);
     for spare in &UPLOAD_SPARE {
-        let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
-        drop(freed); // Release D3D12 objects outside the lock.
+        let freed = {
+            let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+            // ([`sweep_idle`]: what was asked for since the last sweep stays, above `most`.)
+            if sweep_idle() && !critical { spare.trim_above(most) } else { spare.trim_to(most) }
+        };
+        reap(freed); // Release D3D12 objects outside the lock.
     }
 }
 
@@ -3275,6 +3419,33 @@ fn keeps_under_pressure() -> bool {
 /// [`trim_spare_chunks`] for a hard flush (F7).
 pub(crate) fn drop_spare_chunks() {
     trim_spare_chunks();
+}
+
+/// [`trim_spare_chunks`] for the [`sweep`] with [`sweep_idle`]: of each pool what stayed idle since
+/// the last sweep, above [`spare_trim_to`]'s line ([`Spare::trim_above`]), destroyed by [`reap`];
+/// everything, as [`trim_spare_chunks`], when commit is critical. The other callers (a refused
+/// allocation, F7) still free at once.
+fn trim_spare_chunks_idle() -> u64 {
+    if crate::residency::critical_commit() {
+        return trim_spare_chunks();
+    }
+    uav_pool::trim_uav_spare_pressure_idle();
+    let floor = spare_trim_to(keeps_under_pressure(), false);
+    let mut freed: Vec<(Chunk, u64)> = Vec::new();
+    for pool in [&SPARE, &SPARE_SHARED] {
+        freed.extend(pool.lock().unwrap_or_else(|e| e.into_inner()).trim_above(floor));
+    }
+    if freed.is_empty() {
+        return 0;
+    }
+    let count = freed.len() as u64;
+    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    reap(freed);
+    bytes
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
@@ -9852,6 +10023,8 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            let pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            tracing::error!(pipelines = ?*pipelines, "failing host command list pipelines");
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -12102,6 +12275,9 @@ struct Batch {
     front_at: ByCopy<usize>,
     front_spans: Vec<(usize, usize, usize)>,
     front_given: Vec<u32>,
+    /// Reusable keep-flags for [`Batch::refresh_front`]'s scoped parallel sift
+    /// (`VICTORY_FRONT_SIFT_FAST=1`, zero alloc per flush).
+    front_keep: Vec<std::sync::atomic::AtomicBool>,
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
@@ -12153,6 +12329,16 @@ fn refresh_front() -> bool {
 fn front_sift() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT"))
+}
+
+/// Lock-free, zero-allocation scoped parallel refresh sifting
+/// (`VICTORY_FRONT_SIFT_FAST=1`, off by default): snapshots `watch`'s `ahead`
+/// list once per flush, uses [`crate::shadow::Shadow::nothing_new_with`] so no
+/// span acquires the journal lock, and above 256 spans sifts in 64-span chunks
+/// via [`crate::shadow::wide_each_scoped`] without allocating boxed jobs.
+fn front_sift_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT_FAST"))
 }
 
 /// [`front_sift`]: the spans that may copy something, in their order.
@@ -12629,9 +12815,38 @@ impl Batch {
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
         let mut lap = std::time::Instant::now();
-        // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
+        // Very many are sifted on all threads with `VICTORY_FRONT_SIFT` (or
+        // zero-alloc lock-free scoped sift with `VICTORY_FRONT_SIFT_FAST=1`).
         const FEW: usize = 256;
-        if front_sift() && !batch && spans.len() > FEW {
+        if front_sift_fast() && !batch {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            let ahead_snap = &self.ahead_snap;
+            let all = spans.len();
+            if all > FEW {
+                if self.front_keep.len() < all {
+                    self.front_keep.resize_with(all, || std::sync::atomic::AtomicBool::new(false));
+                }
+                let keep = &self.front_keep[..all];
+                crate::shadow::wide_each_scoped(all, 64, &|lo, hi| {
+                    for i in lo..hi {
+                        let (shadow, from, to) = &spans[i];
+                        keep[i].store(!shadow.nothing_new_with(ahead_snap, *from, *to - *from), Ordering::Relaxed);
+                    }
+                });
+                let mut i = 0usize;
+                spans.retain(|_| {
+                    let k = keep[i].load(Ordering::Relaxed);
+                    i += 1;
+                    k
+                });
+            } else {
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+            }
+            let skipped = (all - spans.len()) as u64;
+            if skipped != 0 {
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
+        } else if front_sift() && !batch && spans.len() > FEW {
             spans = sift_front(spans);
         } else {
             let all = spans.len();
@@ -12665,10 +12880,6 @@ impl Batch {
         if due.len() > 1 && !spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
             largest_first(&mut due, |staging| staging.memory().1);
         }
-        if ahead {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-        }
-        let ahead_snap = &self.ahead_snap;
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         crate::shadow::wide_each_scoped(spans.len() + due.len(), 1, &|lo, hi| {
@@ -12820,6 +13031,9 @@ impl Batch {
             if batch {
                 let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 self.refreshes.retain(|_| !same.next().unwrap_or(false));
+            } else if front_sift_fast() {
+                let ahead_snap = &self.ahead_snap;
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             } else {
                 self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             }

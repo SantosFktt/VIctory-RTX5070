@@ -2938,6 +2938,7 @@ fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    let fn_began = std::time::Instant::now();
     let flush = FLUSH_ASKED.swap(0, Relaxed);
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
@@ -2995,7 +2996,22 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    // With `VICTORY_SWEEP_IDLE=1` the looks below stop after [`SWEEP_LOOK_MS`]
+    // ([`SWEEP_CARD_LOOK_MS`] while the card's rule lets copies go) and go on
+    // from there at the next sweep: they ran on the submitting thread inside a
+    // frame, holding the table every title thread that makes or releases a
+    // texture waits for, 10 to 63 ms a second in the boat scene under memory
+    // pressure (runs sweepA/B/C, 2026-11-30).
+    let scan_began = std::time::Instant::now();
+    let budgeted = crate::host::sweep_idle() && flush == 0;
+    let out_of_time_after = |looked: usize, ms: u64| {
+        budgeted && looked % 64 == 0 && scan_began.elapsed() >= std::time::Duration::from_millis(ms)
+    };
+    let out_of_time = |looked: usize| out_of_time_after(looked, SWEEP_LOOK_MS);
+    let mut lap = LetGoLaps::new(fn_began);
+    lap.lap(0);
     let all = textures();
+    lap.lap(1);
     // First, whatever the card's use: copies of placed textures the title
     // streamed out (their first page unmapped) that nothing holds and nothing
     // asked for in `STREAMED_OUT_IDLE_MS`. The title cannot read them, and by
@@ -3006,8 +3022,12 @@ pub(crate) fn let_go_idle() {
     if sweep_unmapped_on() {
         const PART: usize = 8192;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let (mut looked, mut next) = (0, 0);
+        let (mut looked, mut next, mut stopped) = (0, 0, false);
         for &at in all.range(FROM.load(Relaxed)..).take(PART) {
+            if looked > 0 && out_of_time(looked) {
+                stopped = true;
+                break;
+            }
             looked += 1;
             next = at + 1;
             // SAFETY: as below.
@@ -3052,8 +3072,9 @@ pub(crate) fn let_go_idle() {
                 crate::host::retire(host);
             }
         }
-        FROM.store(if looked == PART { next } else { 0 }, Relaxed);
+        FROM.store(if looked == PART || stopped { next } else { 0 }, Relaxed);
     }
+    lap.lap(2);
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -3067,6 +3088,7 @@ pub(crate) fn let_go_idle() {
         }
         by_age.sort_unstable();
     }
+    lap.lap(3);
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
@@ -3081,11 +3103,23 @@ pub(crate) fn let_go_idle() {
     } else {
         PART
     };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+    // (Budgeted, a look over all of them also goes on where the last one stopped.)
+    let resumable = part == PART || (budgeted && part == usize::MAX && !whole);
+    let from = if resumable { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let mut stopped = false;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
+            break;
+        }
+        let ms = if part == PART { SWEEP_LOOK_MS } else { SWEEP_CARD_LOOK_MS };
+        if looked > 0 && out_of_time_after(looked, ms) {
+            // From this one on at the next sweep (by age: the oldest, looked up again).
+            if resumable {
+                FROM.store(at, Relaxed);
+            }
+            stopped = true;
             break;
         }
         looked += 1;
@@ -3180,6 +3214,11 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    // A whole look that got to the end begins at the start next time.
+    if resumable && part == usize::MAX && !stopped {
+        FROM.store(0, Relaxed);
+    }
+    lap.lap(4);
     // Every 5 s, also reclaim placed render targets / UAVs whose title memory
     // has been unmapped and which have been idle and unreferenced for 30 s.
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3235,6 +3274,8 @@ pub(crate) fn let_go_idle() {
     // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
     // card passed its line).
     drop(all);
+    lap.lap(5);
+    lap.keep(part, by_age.len());
     if most != u64::MAX {
         SWEEP_LIMITED[0].fetch_add(1, Relaxed);
         SWEEP_LIMITED[1].fetch_add(most, Relaxed);
@@ -3470,6 +3511,39 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    // With `VICTORY_SWEEP_IDLE=1`: a pass that looked and let nothing go waits
+    // longer before the next (2 s, doubled up to 30 s; a pass that lets one go
+    // starts again at every sweep). On this PC it never let a texture go (0 in
+    // three sessions: every idle-looking texture was shown by a slot shaders
+    // pick by index), yet while the card stayed over its line it looked at
+    // 45,000-77,000 textures in every sweep, 20-37 ms on the submitting thread
+    // once a second (run sweepE, and the user's gunfight run-20261130-192502:
+    // 210 s of it).
+    static NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static BACKOFF_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let backs_off = flush == 0 && crate::host::sweep_idle();
+    let now = crate::host::now_ms();
+    if backs_off && now < NEXT_MS.load(Relaxed) {
+        return (0, 0);
+    }
+    let began = std::time::Instant::now();
+    let (n, bytes) = slot_evict_pass(video, idle_ms, frames, flush);
+    if backs_off {
+        if n == 0 && began.elapsed() >= std::time::Duration::from_millis(2) {
+            let wait = (BACKOFF_MS.load(Relaxed) * 2).clamp(2_000, 30_000);
+            BACKOFF_MS.store(wait, Relaxed);
+            NEXT_MS.store(now + wait, Relaxed);
+        } else if n > 0 {
+            BACKOFF_MS.store(0, Relaxed);
+        }
+    }
+    (n, bytes)
+}
+
+/// One pass of [`slot_evict`].
+#[cfg(windows)]
+fn slot_evict_pass(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
     let forced = flush != 0;
     static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -3659,6 +3733,52 @@ pub(crate) static STREAMED_OUT: [std::sync::atomic::AtomicU64; 2] = [const { std
 /// and uploaded again against 9,226 (1.3 GB) without it (runs f-s1, f-h1).
 #[cfg(windows)]
 const STREAMED_OUT_IDLE_MS: u64 = 6_000;
+
+/// With `VICTORY_SWEEP_IDLE=1`: the milliseconds of a sweep [`let_go_idle`]'s
+/// looks a part at a time may take before they go on at the next sweep.
+#[cfg(windows)]
+const SWEEP_LOOK_MS: u64 = 4;
+
+/// The same while the card's rule lets copies go (by age, or a look over all
+/// of them): longer, as room on the card is what it makes.
+#[cfg(windows)]
+const SWEEP_CARD_LOOK_MS: u64 = 8;
+
+/// [`let_go_idle`]'s last run by part, in microseconds (for the sweep's line,
+/// `crate::host`): before the table, waiting for the table, the streamed-out
+/// look, the look by age and its sort, the main look, the dead render targets;
+/// then the kind of main look (0: by age, 8192: a part, else all) and the
+/// textures looked at by age.
+#[cfg(windows)]
+pub(crate) static LET_GO_US: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[cfg(windows)]
+struct LetGoLaps {
+    at: std::time::Instant,
+    us: [u64; 6],
+}
+
+#[cfg(windows)]
+impl LetGoLaps {
+    fn new(began: std::time::Instant) -> Self {
+        LetGoLaps { at: began, us: [0; 6] }
+    }
+
+    fn lap(&mut self, part: usize) {
+        let now = std::time::Instant::now();
+        self.us[part] = (now - self.at).as_micros() as u64;
+        self.at = now;
+    }
+
+    fn keep(&self, part: usize, by_age: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (i, us) in self.us.iter().enumerate() {
+            LET_GO_US[i].store(*us, Relaxed);
+        }
+        LET_GO_US[6].store(part.min(u64::MAX as usize) as u64, Relaxed);
+        LET_GO_US[7].store(by_age as u64, Relaxed);
+    }
+}
 
 /// Whether [`let_go_idle`] lets go of copies of streamed-out textures first,
 /// whatever the card's use (`VICTORY_SWEEP_UNMAPPED=0`: not, as before: by age

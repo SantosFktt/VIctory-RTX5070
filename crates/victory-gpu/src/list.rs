@@ -369,8 +369,9 @@ pub(crate) fn trim_idle(now: u64) {
         retired
     };
     TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    // Releasing D3D12 objects and returning scratch must not hold the pool lock.
-    drop(retired);
+    // Releasing D3D12 objects and returning scratch must not hold the pool lock (and with
+    // `VICTORY_SWEEP_IDLE=1` is not done on the sweep's thread: up to 26 ms of it, run sweepB).
+    crate::host::reap(retired);
 }
 
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),

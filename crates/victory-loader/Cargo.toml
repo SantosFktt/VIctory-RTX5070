@@ -34,6 +34,8 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scheduled stack dumps and the like).
 diagnostics = []
+# The sampling profiler alone (`VICTORY_PROFILE`), for a release build.
+profile = []
 
 [lints]
 workspace = true

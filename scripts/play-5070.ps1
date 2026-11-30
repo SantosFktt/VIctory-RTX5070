@@ -10,7 +10,7 @@
 #   scripts\play-5070.ps1 -Env 'VICTORY_X=1;VICTORY_Y=2'
 param(
     [string]$Exe = '',
-    [ValidateSet('release', 'release-zen5', 'diag', 'diag-zen5')][string]$Build = 'release',
+    [ValidateSet('release', 'release-zen5', 'diag', 'diag-zen5')][string]$Build = 'release-zen5',
     [ValidateSet('1080', '1440', '1080to1440', '4k')][string]$Res = '1080',
     [switch]$SeriesS,
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'quality',
@@ -48,10 +48,42 @@ New-Item -ItemType Directory -Force $logs | Out-Null
 $runLog = Join-Path (Resolve-Path $logs) ("run-{0:yyyyMMdd-HHmmss}.log" -f (Get-Date))
 
 $moreMap = [ordered]@{
-    VICTORY_ADAPTER     = 'RTX'
-    VICTORY_FULLSCREEN  = '1'
-    VICTORY_DLSS_PRESET = 'auto'
-    VICTORY_LOG_FILE    = $runLog
+    VICTORY_ADAPTER                = 'RTX'
+    VICTORY_DLSS_PRESET            = 'auto'
+    VICTORY_LOG_FILE               = $runLog
+    # Keep F1 menu restarts routed through play-5070.ps1 with the chosen build profile.
+    VICTORY_MENU_PLAY              = $PSCommandPath
+    VICTORY_MENU_CWD               = $repo
+    VICTORY_MENU_ARGS              = "-Exe `$env:VICTORY_MENU_EXE -Build $Build"
+    # Anti-stutter + anti-flicker + CPU tuning measured on RTX 5070 + 9800X3D (2026-11-30):
+    # - Short async pipeline wait avoids 500-1400 ms combat shader hitches.
+    # - WAIT_RESIDENT=textures cuts 99.5% of buffer MakeResident/map stalls (0 device losses).
+    # - FETCH_CHECK=1 catches 9-12 torn fetches/frame (eliminates 1-frame flickers/deformations).
+    # - CARD_STEPS_JOIN=4096 coalesces 1,300-2,155 intermediate buffer copies/frame.
+    # - FRONT_SIFT_FAST=1 uses lock-free zero-alloc scoped parallel refresh sifting.
+    # - SWEEP_IDLE=1: the 1 Hz sweep trims only idle spares under memory pressure and destroys them
+    #   on a reaper thread (it was a 42-77 ms frame every second, timeline tl1 2026-11-30 night).
+    VICTORY_SWEEP_IDLE             = '1'
+    # - PROCESS_MEMORY=0: no 5 s walk of the address space (~88,000 VirtualQuery, 0.7 s; single
+    #   queries of 83-129 ms contending with the title's mapping; it only makes a log line).
+    VICTORY_PROCESS_MEMORY         = '0'
+    # - SLOT_EVICT=0 (play-foxhound.ps1 turns it on): here it never let a texture go (0 in three
+    #   sessions), but while VRAM sat over its line it scanned 45,000-77,000 textures every second,
+    #   20-37 ms of the submitting thread (the user's gunfight: 210 s of it). With SWEEP_IDLE=1 it
+    #   would back off anyway (2 s doubling to 30 s after a pass that frees nothing).
+    VICTORY_SLOT_EVICT             = '0'
+    VICTORY_PIPELINE_WAIT_MS       = '16'
+    VICTORY_PIPELINE_WAIT_FREE     = '1'
+    VICTORY_SCREEN_WAIT_ONCE       = '1'
+    VICTORY_WAIT_RESIDENT          = 'textures'
+    VICTORY_NOT_ZEROED             = '1'
+    VICTORY_FETCH_CHECK            = '1'
+    VICTORY_AMBIENT_SPECULAR_BOUND = '1'
+    VICTORY_CARD_STEPS_JOIN        = '4096'
+    VICTORY_FRONT_SIFT_FAST        = '1'
+}
+if ($NoMenu) {
+    $moreMap.VICTORY_FULLSCREEN = '1'
 }
 
 try {

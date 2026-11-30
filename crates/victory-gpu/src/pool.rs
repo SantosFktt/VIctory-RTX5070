@@ -312,7 +312,7 @@ struct Pool<B> {
     making_ahead: usize,
 }
 
-impl<B: Clone> Pool<B> {
+impl<B: Clone + 'static> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
         Self::with_budget(most, &SPARES)
     }
@@ -469,7 +469,11 @@ impl<B: Clone> Pool<B> {
         self.reclaim(now, self.budget.load(Ordering::Relaxed), false);
     }
 
+    /// Blocks let go are destroyed by `crate::host::reap` (with `VICTORY_SWEEP_IDLE=1` on the
+    /// reaper thread, not under this pool's lock on the sweep's thread: one took 95–119 ms of a
+    /// sweep, runs sweepA/sweepB of 2026-11-30).
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        let mut gone: Vec<Block<B>> = Vec::new();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -491,13 +495,16 @@ impl<B: Clone> Pool<B> {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
                     if spare > most {
-                        *block = None;
+                        gone.extend(block.take());
                         self.free_bytes -= BLOCK;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(BLOCK, Ordering::Relaxed);
                     }
                 }
             }
+        }
+        if !gone.is_empty() {
+            crate::host::reap(gone);
         }
     }
 

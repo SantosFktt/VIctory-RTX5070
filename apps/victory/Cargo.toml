@@ -39,6 +39,8 @@ diagnostics = [
 ]
 # The A/B switches (`VICTORY_AB`) in a build without the rest of diagnostics.
 ab = ["victory-hle/ab"]
+# The sampling profiler (`VICTORY_PROFILE`) in a build without the rest of diagnostics.
+profile = ["victory-loader/profile"]
 
 [lints]
 workspace = true

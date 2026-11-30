@@ -3,9 +3,11 @@
 #   scripts\build-5070.ps1 -Build release-zen5   fat LTO + -C target-cpu=znver5
 #   scripts\build-5070.ps1 -Build diag          diagnostics build
 #   scripts\build-5070.ps1 -Build diag-zen5     diagnostics + fat LTO + znver5
+#   scripts\build-5070.ps1 -Build release-zen5 -Features profile   + the sampling profiler (VICTORY_PROFILE)
 param(
     [ValidateSet('release', 'release-zen5', 'diag', 'diag-zen5')][string]$Build = 'release',
-    [string]$Cpu = 'znver5'
+    [string]$Cpu = 'znver5',
+    [string]$Features = ''
 )
 $root = Split-Path $PSScriptRoot -Parent
 $cargo = "$env:USERPROFILE\.cargo\bin\cargo.exe"
@@ -19,11 +21,13 @@ if ($Build -like '*-zen5') {
 $watch = [Diagnostics.Stopwatch]::StartNew()
 Push-Location $root
 try {
+    $feat = @(if ($Build -like 'diag*') { 'diagnostics' }) + @($Features -split '[ ,]+' | Where-Object { $_ })
+    $fargs = if ($feat.Count) { @('--features', ($feat -join ',')) } else { @() }
     switch ($Build) {
-        'release'      { & $cargo build --release --locked -p victory }
-        'release-zen5' { & $cargo build --locked --profile release-zen5 -p victory }
-        'diag'         { & $cargo build --locked --profile diag -p victory --features diagnostics }
-        'diag-zen5'    { & $cargo build --locked --profile diag-zen5 -p victory --features diagnostics }
+        'release'      { & $cargo build --release --locked -p victory @fargs }
+        'release-zen5' { & $cargo build --locked --profile release-zen5 -p victory @fargs }
+        'diag'         { & $cargo build --locked --profile diag -p victory @fargs }
+        'diag-zen5'    { & $cargo build --locked --profile diag-zen5 -p victory @fargs }
     }
     $ok = $LASTEXITCODE -eq 0
 } finally {

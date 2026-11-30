@@ -209,7 +209,8 @@ fn window_trim_uav_spare(floor: u64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .trim_above(floor);
-    account_trimmed(trimmed);
+    // (From the sweep: [`reap`] destroys them on its thread with `VICTORY_SWEEP_IDLE=1`.)
+    account_trimmed(trimmed, true);
 }
 
 /// Trims [`UAV_SPARE`] down to `max_bytes` immediately.
@@ -218,7 +219,15 @@ pub(super) fn trim_uav_spare_to(max_bytes: u64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .trim_to(max_bytes);
-    account_trimmed(trimmed);
+    account_trimmed(trimmed, false);
+}
+
+/// As [`trim_uav_spare_to`] with `VICTORY_SWEEP_IDLE=1` and nothing critical: only what stayed
+/// idle since the last trim goes, above `floor` ([`Spare::trim_above`]): under the PC's memory
+/// pressure the spares went to 0 every second though frames use them (made again at once).
+fn trim_uav_spare_idle(floor: u64) {
+    let trimmed = UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_above(floor);
+    account_trimmed(trimmed, true);
 }
 
 /// Called when host memory is pressured (`trim_spare_chunks`).
@@ -231,23 +240,32 @@ pub(super) fn trim_uav_spare_pressure() {
     trim_uav_spare_to(floor);
 }
 
+/// [`trim_uav_spare_pressure`] for the sweep with `VICTORY_SWEEP_IDLE=1` (`trim_spare_chunks_idle`):
+/// idle spares only, destroyed off the sweep's thread; all of them at once when commit is critical.
+pub(super) fn trim_uav_spare_pressure_idle() {
+    if crate::residency::critical_commit() {
+        trim_uav_spare_to(0);
+    } else {
+        trim_uav_spare_idle(if keeps_under_pressure() { UAV_SPARE_WARM_FLOOR } else { 0 });
+    }
+}
+
 /// Once-per-second sweep hook (`Host::sweep`): trims on VRAM or host pressure
 /// and advances the 10-second idle-watermark window when `allocator_trim` is on.
 pub(super) fn sweep_uav_spare() {
     let (vram_high, vram_critical) = high_vram_usage();
-    if crate::residency::critical_commit()
-        || vram_critical
-        || (crate::residency::pressured() && !keeps_under_pressure())
-    {
-        trim_uav_spare_to(0);
+    let critical = crate::residency::critical_commit() || vram_critical;
+    let idle = sweep_idle() && !critical;
+    if critical || (crate::residency::pressured() && !keeps_under_pressure()) {
+        if idle { trim_uav_spare_idle(0) } else { trim_uav_spare_to(0) }
     } else if crate::residency::pressured() || vram_high {
-        trim_uav_spare_to(UAV_SPARE_WARM_FLOOR);
+        if idle { trim_uav_spare_idle(UAV_SPARE_WARM_FLOOR) } else { trim_uav_spare_to(UAV_SPARE_WARM_FLOOR) }
     } else {
         maybe_window_trim();
     }
 }
 
-fn account_trimmed(trimmed: Vec<(ID3D12Resource, u64)>) {
+fn account_trimmed(trimmed: Vec<(ID3D12Resource, u64)>, later: bool) {
     if trimmed.is_empty() {
         return;
     }
@@ -256,7 +274,12 @@ fn account_trimmed(trimmed: Vec<(ID3D12Resource, u64)>) {
     UAV_SPARE_STATS[2].fetch_sub(count, Ordering::Relaxed);
     UAV_SPARE_STATS[3].fetch_sub(bytes, Ordering::Relaxed);
     UAV_SPARE_STATS[4].fetch_add(bytes, Ordering::Relaxed);
-    drop(trimmed);
+    if later {
+        // (`VICTORY_SWEEP_IDLE=1`: on the reaper thread, not the sweep's.)
+        reap(trimmed);
+    } else {
+        drop(trimmed);
+    }
 }
 
 #[cfg(test)]

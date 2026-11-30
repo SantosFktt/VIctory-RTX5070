@@ -155,6 +155,8 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// When a submission last took it (`super::now_ms`), for [`trim`].
+    taken: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -179,13 +181,36 @@ fn kept() -> u64 {
 /// Under host memory pressure the spares go down to a hot floor, all gone
 /// when commit is critical (as the copy sources' spares are, `spare_trim_to`
 /// in `host.rs`). The sweep calls this with the others.
+///
+/// With `VICTORY_SWEEP_IDLE=1` ([`super::sweep_idle`]) only spares no submission took for
+/// [`IDLE_MS`] go (the largest first, down to the floor), and they are destroyed off the
+/// submitting thread ([`super::reap`]): the ones taken in the last seconds are in use about every
+/// frame, and freeing them freed nothing (they were made and mapped again within the frame).
 pub(super) fn trim() {
-    let floor = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
-        spare.remove(0);
-    }
+    let critical = crate::residency::critical_commit();
+    let floor = if critical { 0 } else { 16 << 20 };
+    let idle_only = super::sweep_idle() && !critical;
+    let now = super::now_ms();
+    let gone: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total: u64 = spare.iter().map(|m| m.size).sum();
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while total > floor && i < spare.len() {
+            if idle_only && now.saturating_sub(spare[i].taken) < IDLE_MS {
+                i += 1;
+                continue;
+            }
+            total -= spare[i].size;
+            gone.push(spare.remove(i));
+        }
+        gone
+    };
+    super::reap(gone);
 }
+
+/// A spare send buffer no submission took for this long is idle ([`trim`]).
+const IDLE_MS: u64 = 2_000;
 
 /// Whether the memory lies in the card's memory, written by the CPU through
 /// the bus (`VICTORY_SEND_BAR=1`): the copies on the card's drawing queue, which
@@ -217,7 +242,9 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            let mut memory = spare.swap_remove(i);
+            memory.taken = super::now_ms();
+            return Some(memory);
         }
     }
     // By doubles, so that the next of about this size finds it: what
@@ -236,6 +263,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        taken: super::now_ms(),
     })
 }
 
