@@ -6,6 +6,7 @@ param(
     [string]$Env = '',
     [string]$Play = '',
     [int]$Seconds = 240,
+    [switch]$Focus,
     [Parameter(Mandatory)][string]$Out
 )
 $root = Split-Path $PSScriptRoot -Parent
@@ -33,6 +34,8 @@ $prev = Get-CimInstance Win32_PerfRawData_PerfOS_Memory
 $world = $null
 $mid1Shot = $false
 $mid2Shot = $false
+$lastFocusTry = [datetime]::MinValue
+$lastFocusState = $null
 $start = Get-Date
 $enterUntil = $start.AddMinutes(5.5)
 function Get-LatestLogDraws([datetime]$since) {
@@ -82,6 +85,23 @@ try {
                 "world at $($now.ToString('HH:mm:ss')) (draws=$draws)"
             } elseif ($now -lt $enterUntil -and [int]($now - $start).TotalSeconds % 8 -eq 0) {
                 & "$root\scripts\shot.ps1" -Out "$env:TEMP\victory-shot.png" -Enter 1 | Out-Null
+            }
+        }
+        if ($Focus -and $world -and $p) {
+            $gw = [VicWin]::FindGameWindow([uint32]$p.Id)
+            if ($gw -ne [IntPtr]::Zero) {
+                $isFg = [VicWin]::GetForegroundWindow() -eq $gw
+                if ($lastFocusTry -eq [datetime]::MinValue -or (-not $isFg -and ($now - $lastFocusTry).TotalSeconds -ge 10)) {
+                    $ok = [VicWin]::FocusWindow($gw)
+                    $lastFocusTry = $now
+                    if ($lastFocusState -ne $ok) {
+                        $lastFocusState = $ok
+                        "focus: $ok"
+                    }
+                } elseif ($isFg -and $lastFocusState -eq $false) {
+                    $lastFocusState = $true
+                    "focus: True"
+                }
             }
         }
         if ($world -and -not $mid1Shot -and ($now - $world).TotalSeconds -ge 35) {
