@@ -6162,15 +6162,16 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
-    /// it patches the image for it): the frontend's last triangle is drawn
-    /// in output pixels, but some screens project it against the legacy
-    /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
-    /// the projection lands on the 2560x1440 target. The scissor and target
-    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
-    /// GPL-3.0-or-later).
+    /// With a custom Series X output (`VICTORY_NATIVE_1440P=1`, set by the
+    /// runner when it patches the image for 2560x1440 or `VICTORY_NATIVE_SIZE`):
+    /// the frontend's last triangle is drawn in output pixels, but some screens
+    /// project it against the legacy 3840x2160 canvas; for that draw the
+    /// viewport is the canvas, so that the projection lands on the target. The
+    /// scissor and target keep their output size. From DexNom's fork
+    /// (`State::native_frontend_viewport`, GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static TARGET_SIZE: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
             || self.depth != 0
         {
@@ -6179,7 +6180,19 @@ impl State {
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        let (target_w, target_h) = *TARGET_SIZE.get_or_init(|| {
+            std::env::var("VICTORY_NATIVE_SIZE")
+                .ok()
+                .and_then(|v| {
+                    let (w, h) = v.trim().split_once(['x', 'X'])?;
+                    let w = w.trim().parse::<u32>().ok()?;
+                    let h = h.trim().parse::<u32>().ok()?;
+                    ((1280..=7680).contains(&w) && (720..=4320).contains(&h) && w % 8 == 0 && h % 8 == 0)
+                        .then_some((w as f32, h as f32))
+                })
+                .unwrap_or((2560.0, 1440.0))
+        });
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, target_w, target_h) {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;

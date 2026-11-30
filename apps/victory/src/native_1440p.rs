@@ -121,6 +121,11 @@ const LEGACY_UI_HEIGHT: u32 = 2160;
 /// 0x4000000`, the Series X value (Series S: `0x5200000`, picked by
 /// `cmovne` on the title's Series S check).
 const UI_POOL: u32 = 0x0247_ad4a;
+/// Back-buffer / UI pool left-over check at `0x247AF25` (`cmp rax, 1FFFFFh;
+/// jbe +1; int3`): smaller output targets (such as 1920x1080) leave more than
+/// 2 MiB of the 94 MiB pool unused and would otherwise trap on `int3`.
+const POOL_CHECK: u32 = 0x0247_af25;
+const STOCK_POOL_CHECK: &str = "a82361972f2771864a7cf22c0b00e9e84aef1572c945d0c5d93dc3a24177f5b2";
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -212,6 +217,9 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(*pool == [0xb9, 0, 0, 0, 4], "unexpected Series X UI pool size");
     pool[1..].copy_from_slice(&pool_size.to_le_bytes());
+    if (width(), height()) != DEFAULT {
+        patch_pool_check(image)?;
+    }
 
     // The output settings as Series S's preset has them (legacy UI flag 1,
     // legacy UI size 3840x2160), with a 2560x1440 output, written into the
@@ -327,6 +335,15 @@ pub(super) fn prepare_native_scene(image: &mut PreparedImage) -> Result<()> {
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
     *scale = 1.0f32.to_le_bytes();
+    Ok(())
+}
+
+/// Skips the UI pool left-over `int3` check (`jbe +1` -> `jmp +1`) when
+/// running at a custom output size smaller than 2560x1440.
+fn patch_pool_check(image: &mut PreparedImage) -> Result<()> {
+    let check = field::<9>(image, POOL_CHECK)?;
+    ensure!(same(&check[..], STOCK_POOL_CHECK), "unexpected UI pool left-over check");
+    check[6] = 0xeb;
     Ok(())
 }
 
@@ -457,5 +474,17 @@ mod tests {
         let changed = stock.iter().zip(&image.bytes).filter(|(a, b)| a != b).count();
         assert!((1..=4).contains(&changed));
         assert!(prepare_native_scene(&mut image).is_err());
+    }
+
+    #[test]
+    fn patches_the_ui_pool_check_for_custom_sizes() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        patch_pool_check(&mut image).unwrap();
+        assert_eq!(field::<9>(&mut image, POOL_CHECK).unwrap()[6], 0xeb);
+        assert!(patch_pool_check(&mut image).is_err());
     }
 }

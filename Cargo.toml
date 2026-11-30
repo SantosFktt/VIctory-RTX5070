@@ -77,3 +77,14 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# Local Zen 5 profiles (Ryzen 7 9800X3D, fat LTO, single codegen unit).
+[profile.release-zen5]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+[profile.diag-zen5]
+inherits = "diag"
+lto = "fat"
+codegen-units = 1

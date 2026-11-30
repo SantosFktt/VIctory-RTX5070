@@ -24,7 +24,7 @@
 # Every VICTORY_... switch is described in a comment where the code reads it.
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('diag', 'release')][string]$Build = 'release',
+    [ValidateSet('diag', 'release', 'release-zen5', 'diag-zen5')][string]$Build = 'release',
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160).
@@ -320,6 +320,8 @@ if (-not (Test-Path $victory)) {
     Push-Location $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p victory --features diagnostics }
+        elseif ($Build -eq 'diag-zen5') { cargo build --locked --profile diag-zen5 -p victory --features diagnostics }
+        elseif ($Build -eq 'release-zen5') { cargo build --locked --profile release-zen5 -p victory }
         else { cargo build --release --locked -p victory }
     } finally { Pop-Location }
     if (-not (Test-Path $victory)) { Write-Host "The build did not make $victory."; exit 1 }
