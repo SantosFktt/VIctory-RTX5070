@@ -8,7 +8,40 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-11-30 noite (diagnóstico do stutter no tiroteio: tradução das listas satura a CPU).
+Última atualização: 2026-12-01 madrugada (Antigravity: otimização de CPU `victory-submit`/`victory-list` + barreiras/indiretos de GPU; +14–20 % fps médio, +18–38 % harmônico, envio −6 a −12 ms no pesado).
+
+## 2026-12-01 (madrugada, Antigravity): gargalo duplo CPU (`victory-submit`) + GPU (barreiras/shaders)
+
+- **Diagnóstico do log `run-20261130-210231.log` + perfil GPU por pipeline (`VICTORY_CARD_METER_PIPELINES=1`, `run-20261130-232222.log`):**
+  - Antes do estouro de VRAM (00:08–00:14:36, 7–7,6k draws), a `victory-submit` trabalhava **39–48 ms** e deixava a placa ociosa **9–15 ms por quadro** atrás dela; ao mesmo tempo o `cardmeter` batia **32–38 ms** (e subia pra **75 ms** às 00:19:26–42 quando a VRAM passava +600 MB do orçamento — bug já corrigido em `a44a5243`).
+  - Por pipeline (`VICTORY_CARD_METER_PIPELINES=1`, 881 pipelines distintos/quadro): nenhum culpado único — topo em `PS_CompositeIndirectDrawBlend` (~0,69 ms), `CS_ScreenProbes_TemporalResolve_ReflectiveCaustics` (~0,74 ms, `WAVE64-FOLD` 74 VGPRs), `CS_WriteRasterClassificationResults` (~0,50 ms, `WAVE64-WIDE`), `CS_GenerateShadowMasks_HairOnly` (~0,48 ms), `CS_FinalGather` (~0,30 ms), `meshlet_culling` e `smh_gen`/`smh_sim`.
+  - `VICTORY_BARRIER_STATS=1` revelou **815 barreiras globais de UAV** (mais 44 enhanced globais = **859 drenos completos da placa por quadro**; 0 per-resource UAV) no barco.
+  - Em `release-zen5`, `p2-report.txt` mostrava **5,54 % da `victory-submit`** e **3,18 % da `victory-relay`** no Process Heap do Windows (`RtlSizeHeap`/`RtlFreeHeap`), porque `Counting`/`ALLOC_CACHE` não existiam no release.
+- **Mudanças em Rust (todas atrás de chaves `VICTORY_*`, sem mexer em `Cargo.lock` nem `victory-shader`):**
+  - `crates/victory-gpu/src/copystat.rs`: portado `alloc_cache` (`VICTORY_ALLOC_CACHE=1`, desligado por padrão; 2 níveis FLS por thread + lotes globais 16 B–512 KiB, `realloc` in-bucket O(1)) para **ambos** `diag` (`Counting`) e `release` (`FastAlloc` sem contadores, zero custo quando desligado).
+  - `crates/victory-gpu/src/host/card_steps.rs`: novo `VICTORY_CARD_STEPS_FAST=1` (desligado por padrão) pula `Does::Refresh` em `does_of()` quando a submissão não tem `Step::Copy` (~5,5× menos entradas em `plan`) e pré-aloca `does`/`steps`.
+  - `crates/victory-gpu/src/host.rs`: `Batch::refresh_front` sob `VICTORY_FRONT_SIFT_FAST=1` agora filtra índices de `self.spans` in-place (elimina ~17 mil `Arc::clone`/`Arc::drop` e 2 `Vec` por quadro nas faixas limpas) e usa `grain = 4` em `wide_each_scoped` quando não há texturas pendentes.
+- **Chaves existentes medidas e ligadas no `scripts/play-5070.ps1` (todas desligáveis via `-Env`):**
+  - **CPU envio/tradução/guards:** `VICTORY_SUBMIT_SPLIT=1` + `VICTORY_OFF_LINE=1` (tira `card_record`, espera de heaps, escrita de slots e envio da `victory-submit` para a `victory-send`, −4 a −6 ms), `VICTORY_KEEP_GUARD_LOCK=1`, `VICTORY_COPY_BESIDE=1`, `VICTORY_STORE_BESIDE=1`, `VICTORY_CARD_CPU_HEAP=1`, `VICTORY_RYZEN_PREP=1`, `VICTORY_ALLOC_CACHE=1`, `VICTORY_CARD_STEPS_FAST=1`, `VICTORY_ROOT_SAME=1`, `VICTORY_TABLE_SAME=1`.
+  - **GPU barreiras/indiretos:** `VICTORY_QUIET_WAITS=1`, `VICTORY_GROUP_WAITS=ended`, `VICTORY_NARROW_BARRIERS=legacy`, `VICTORY_INDIRECT_BATCH=3` — cortou barreiras globais de UAV de **815 → 626/quadro (−23 %)**.
+- **Testado e DESCARTADO (sem ganho na RTX 5070):**
+  - `VICTORY_HOST_RDNA=1;VICTORY_RDNA_FLOAT=15;VICTORY_SHADER_OPT=511` (3.930 pipelines pré-aquecidos em 245 s, 0 erros, `run-20261201-000252.log`): fps caiu de **42,3 → 39,2** (placa 18,9 → 19,5 ms; > 4,5k draws 27,6 → 30,2 ms; envio 23,7 → 28,1 ms). O compilador DXIL→SASS da NVIDIA já otimiza esses floats/loads bem e `WIDE` (511) aumenta pressão de registradores. Mantido fora.
+- **Progressão A/B no barco (`drops.ps1 -Build release-zen5 -Seconds 100`, Series X 1080p + DLSS Quality):**
+
+| Rodada | Log | fps média / harm. / med. / mín. | > 50 ms / > 100 ms / pior | envio (média / 2,5–4,5k / > 4,5k) | tradução | placa (2,5–4,5k / > 4,5k) |
+|---|---|---|---|---|---|---|
+| Base `sweepG` | `205636` | 35,3 / 31,2 / 35,8 / 15,2 | 6,7 % / 0,49 % / 1.932 ms | 27,5 / 32,5 / 42,4 ms | 3,91 µs | 24,8 / 29,2 ms |
+| Base `sweepH` | `214950` | 35,0 / 28,4 / 40,4 / 10,0 | 6,7 % / 0,51 % / 2.853 ms | 27,8 / 33,2 / 46,3 ms | 3,98 µs | 23,8 / 34,2 ms |
+| `+SUBMIT_SPLIT` (`split2`) | `233138` | 40,1 / 36,2 / 45,4 / 20,6 | 6,9 % / 0,40 % / 285 ms | 24,6 / 26,6 / 37,0 ms | 3,82 µs | 22,7 / 28,7 ms |
+| `+OFF_LINE+KEEP_GUARD` (`split-off`) | `233516` | 39,8 / 34,2 / 44,4 / 11,1 | 6,7 % / 0,54 % / 681 ms | 25,4 / 26,4 / 34,8 ms | 3,86 µs | 23,1 / 30,5 ms |
+| `+BESIDE+CPU_HEAP+RYZEN` (`split-beside`) | `233853` | 41,3 / 37,5 / 45,3 / 19,9 | 5,6 % / 0,50 % / 275 ms | 24,0 / 24,0 / 34,8 ms | 3,81 µs | 21,9 / 30,6 ms |
+| `+ALLOC_CACHE+STEPS_FAST+ROOT/TABLE` (`cpu-all`) | `234950` | 42,0 / 34,8 / 47,0 / 9,1 | 5,5 % / 0,39 % / 562 ms | 23,9 / 23,8 / 32,3 ms | **3,66 µs** | 22,7 / 29,4 ms |
+| **`+GPU barreiras/indiretos` (`gpu-barriers`)** | `235405` | **42,3 / 39,1 / 44,6 / 22,5** | **5,0 % / 0,36 % / 595 ms** | **23,7 / 23,3 / 30,4 ms** | 3,70 µs | **20,8 / 27,6 ms** |
+| **Padrão novo `play-5070.ps1` (`final-sx`)** | `000808` | **40,0 / 36,9 / 41,8 / 20,5** | **5,2 % / 0,42 % / 281 ms** | **23,8 / 24,1 / 36,7 ms** | 3,70 µs | 23,9 / 28,7 ms |
+| Descartado `HOST_RDNA+OPT=511` (`gpu-shaders`) | `000252` | 39,2 / 35,6 / 40,9 / 20,6 | 5,8 % / 0,55 % / 1.035 ms | 28,1 / 24,9 / 35,9 ms | 3,88 µs | 23,0 / 30,2 ms |
+
+- **Visual:** prints `split2`, `split-off`, `split-beside`, `cpu-all`, `gpu-barriers`, `final-sx` (`-mid1`, `-mid2`, final — até 54,5 fps) todos 100 % limpos, sem artefatos.
+- **Próximos alvos (se ainda cair abaixo de 30 fps no tiroteio/pântano real do usuário):** (1) testar no jogo real com `.\scripts\play-5070.ps1` (já usa tudo acima); (2) na `victory-submit`, `send::take` (4,9 ms para 37 MB) e `refreshes` (11–12 ms em `watch::writes` / `GUARDS`); (3) na GPU, reduzir os 626 drenos globais de UAV restantes (ex. barreiras per-resource onde o recurso é conhecido) e investigar `CS_ScreenProbes_TemporalResolve` (`WAVE64-FOLD`, 74 VGPRs).
 
 ## 2026-12-01 (madrugada, Claude): sessão gravada do usuário com a versão nova
 

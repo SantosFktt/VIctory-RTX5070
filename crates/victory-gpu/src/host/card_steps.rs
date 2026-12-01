@@ -836,13 +836,32 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
+/// Opt-in (`VICTORY_CARD_STEPS_FAST=1`): skip `Does::Refresh` in [`does_of`]
+/// when a submission contains no `Step::Copy` (`Does::Refresh` is only read by
+/// [`elsewhere`] for card-planned copies), and pre-allocate `does`/`steps`.
+fn fast_plan() -> bool {
+    crate::asked_for!("VICTORY_CARD_STEPS_FAST")
+}
+
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
-    let mut does = Vec::new();
+    let skip_refresh = fast_plan()
+        && !runs.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..))));
+    let cap: usize = if fast_plan() {
+        runs.iter()
+            .map(|l| {
+                let c = &l.deferred().copies;
+                if skip_refresh { c.len() / 4 } else { c.len() }
+            })
+            .sum()
+    } else {
+        0
+    };
+    let mut does = Vec::with_capacity(cap);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(cap);
     // Fills that take a copy's bytes are not stopped by flights.
     let forwards = place::forwards(written, runs);
     for (n, list) in runs.iter().enumerate() {
@@ -875,6 +894,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     asked: touches(written, at, at.saturating_add(len)),
                 },
                 &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
+                Step::Refresh(..) if skip_refresh => continue,
                 Step::Refresh(shadow, at, len) => Does::Refresh {
                     shadow: Arc::as_ptr(shadow) as usize,
                     from: *at,

@@ -12794,12 +12794,117 @@ impl Batch {
             &mut self.front_spans,
             &mut self.front_given,
         );
+        self.front = true;
+        let batch = crate::shadow::new_batch();
+        if front_sift_fast() && !batch {
+            // Fast path (`VICTORY_FRONT_SIFT_FAST=1`): keep indices into `self.spans`
+            // in-place so clean spans never clone/drop `Arc<Shadow>` or allocate a Vec.
+            let mut out = 0usize;
+            for i in 0..self.front_spans.len() {
+                let (key, from, to) = self.front_spans[i];
+                if let Some(&idx) = self.spans_at.get(&key)
+                    && idx < self.spans.len()
+                {
+                    self.ahead.insert(key, (from, to));
+                    self.front_spans[out] = (idx, from, to);
+                    out += 1;
+                }
+            }
+            self.front_spans.truncate(out);
+            let all = self.front_spans.len();
+            FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+            FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+            let _flush = crate::timeline::span("refreshes of copies");
+            let started = std::time::Instant::now();
+            let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
+            let kept = crate::watch::is_kept();
+            let mut lap = std::time::Instant::now();
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            let ahead_snap = &self.ahead_snap;
+            let all_spans = &self.spans;
+            const FEW: usize = 256;
+            if all > FEW {
+                if self.front_keep.len() < all {
+                    self.front_keep.resize_with(all, || std::sync::atomic::AtomicBool::new(false));
+                }
+                let keep = &self.front_keep[..all];
+                let front = &self.front_spans;
+                crate::shadow::wide_each_scoped(all, 64, &|lo, hi| {
+                    for i in lo..hi {
+                        let (idx, from, to) = front[i];
+                        keep[i].store(!all_spans[idx].0.nothing_new_with(ahead_snap, from, to - from), Ordering::Relaxed);
+                    }
+                });
+                let mut i = 0usize;
+                self.front_spans.retain(|_| {
+                    let k = keep[i].load(Ordering::Relaxed);
+                    i += 1;
+                    k
+                });
+            } else {
+                self.front_spans.retain(|&(idx, from, to)| !all_spans[idx].0.nothing_new_with(ahead_snap, from, to - from));
+            }
+            let skipped = (all - self.front_spans.len()) as u64;
+            if skipped != 0 {
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
+            if self.front_spans.is_empty() && due.is_empty() {
+                self.front_spans.clear();
+                SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                return;
+            }
+            FRONT[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            lap = std::time::Instant::now();
+            let ahead = !kept && self.front_spans.len() > 1;
+            if ahead {
+                let ranges: Vec<(usize, usize)> = self
+                    .front_spans
+                    .iter()
+                    .filter(|&&(idx, _, _)| all_spans[idx].0.asked_ahead())
+                    .map(|&(_, from, to)| (from, to))
+                    .collect();
+                FRONT[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                if !ranges.is_empty() {
+                    crate::watch::ask_ahead(&ranges);
+                }
+            }
+            FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            lap = std::time::Instant::now();
+            if due.len() > 1 && !self.front_spans.is_empty() && crate::asked_for!("VICTORY_LARGE_TEXTURE_FIRST") {
+                largest_first(&mut due, |staging| staging.memory().1);
+            }
+            let dirty_len = self.front_spans.len();
+            FLUSHES[3].fetch_add(dirty_len as u64, Ordering::Relaxed);
+            let front = &self.front_spans;
+            let grain = if due.is_empty() && dirty_len >= 32 { 4 } else { 1 };
+            crate::shadow::wide_each_scoped(dirty_len + due.len(), grain, &|lo, hi| {
+                for i in lo..hi {
+                    let Some(i) = i.checked_sub(due.len()) else {
+                        due[i].refresh();
+                        continue;
+                    };
+                    let (idx, from, to) = front[i];
+                    Self::update(&all_spans[idx].0, from, to);
+                }
+            });
+            self.front_spans.clear();
+            FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if ahead {
+                crate::watch::ask_ahead_done();
+            }
+            let took = started.elapsed().as_micros() as u64;
+            let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
+            PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
+            PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+            PREPARING[0].fetch_add(took, Ordering::Relaxed);
+            SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return;
+        }
         let spans: Vec<_> = self
             .front_spans
             .drain(..)
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
             .collect();
-        self.front = true;
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -12812,41 +12917,11 @@ impl Batch {
         // `wide_each` so clean buffers never inflate `GetWriteWatch` ranges,
         // thread dispatch counts, or cross-core atomic contention on `FLUSHES[2]`.
         let mut spans = spans;
-        let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
         let mut lap = std::time::Instant::now();
-        // Very many are sifted on all threads with `VICTORY_FRONT_SIFT` (or
-        // zero-alloc lock-free scoped sift with `VICTORY_FRONT_SIFT_FAST=1`).
+        // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
         const FEW: usize = 256;
-        if front_sift_fast() && !batch {
-            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
-            let ahead_snap = &self.ahead_snap;
-            let all = spans.len();
-            if all > FEW {
-                if self.front_keep.len() < all {
-                    self.front_keep.resize_with(all, || std::sync::atomic::AtomicBool::new(false));
-                }
-                let keep = &self.front_keep[..all];
-                crate::shadow::wide_each_scoped(all, 64, &|lo, hi| {
-                    for i in lo..hi {
-                        let (shadow, from, to) = &spans[i];
-                        keep[i].store(!shadow.nothing_new_with(ahead_snap, *from, *to - *from), Ordering::Relaxed);
-                    }
-                });
-                let mut i = 0usize;
-                spans.retain(|_| {
-                    let k = keep[i].load(Ordering::Relaxed);
-                    i += 1;
-                    k
-                });
-            } else {
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
-            }
-            let skipped = (all - spans.len()) as u64;
-            if skipped != 0 {
-                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-            }
-        } else if front_sift() && !batch && spans.len() > FEW {
+        if front_sift() && !batch && spans.len() > FEW {
             spans = sift_front(spans);
         } else {
             let all = spans.len();

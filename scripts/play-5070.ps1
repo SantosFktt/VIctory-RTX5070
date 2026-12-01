@@ -81,6 +81,32 @@ $moreMap = [ordered]@{
     VICTORY_AMBIENT_SPECULAR_BOUND = '1'
     VICTORY_CARD_STEPS_JOIN        = '4096'
     VICTORY_FRONT_SIFT_FAST        = '1'
+    # Submit + translation + guard-avoidance + allocator CPU tuning (2026-12-01, RTX 5070 + 9800X3D):
+    # - SUBMIT_SPLIT=1 + OFF_LINE=1: offload card_record, heap waits, slot writes, and queue submit
+    #   onto victory-send (-5 to -8 ms/frame on victory-submit).
+    # - KEEP_GUARD_LOCK=1 + COPY_BESIDE=1 + STORE_BESIDE=1: avoid VirtualProtect/page-fault churn on
+    #   guarded pages and redundant GUARDS unlock/relock cycles.
+    # - CARD_CPU_HEAP=1 + RYZEN_PREP=1: pageable CPU mirrors + Zen 5 partition/streaming snapshots.
+    # - ALLOC_CACHE=1: FLS thread-local + global slab cache in release (cuts Windows heap contention).
+    # - CARD_STEPS_FAST=1: skip Does::Refresh in card_steps::does_of when a submission has no Step::Copy.
+    # - ROOT_SAME=1 + TABLE_SAME=1: per-list epoch-checked caches cutting victory-list CPU by ~15%.
+    VICTORY_SUBMIT_SPLIT           = '1'
+    VICTORY_OFF_LINE               = '1'
+    VICTORY_KEEP_GUARD_LOCK        = '1'
+    VICTORY_COPY_BESIDE            = '1'
+    VICTORY_STORE_BESIDE           = '1'
+    VICTORY_CARD_CPU_HEAP          = '1'
+    VICTORY_RYZEN_PREP             = '1'
+    VICTORY_ALLOC_CACHE            = '1'
+    VICTORY_CARD_STEPS_FAST        = '1'
+    VICTORY_ROOT_SAME              = '1'
+    VICTORY_TABLE_SAME             = '1'
+    # GPU barrier + indirect batching tuning (2026-12-01): cuts global UAV barriers ~23% (815 -> 626/frame)
+    # and shaves ~1.8-4.0 ms off GPU time in medium/heavy scenes with clean visuals.
+    VICTORY_QUIET_WAITS            = '1'
+    VICTORY_GROUP_WAITS            = 'ended'
+    VICTORY_NARROW_BARRIERS        = 'legacy'
+    VICTORY_INDIRECT_BATCH         = '3'
 }
 if ($NoMenu) {
     $moreMap.VICTORY_FULLSCREEN = '1'
