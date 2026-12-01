@@ -1,3 +1,44 @@
+# VIctory on an RTX 5070
+
+A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title natively on Windows from files the user supplies, tuned for **GeForce RTX 5070 12 GB + AMD Ryzen 7 9800X3D + 32 GB DDR5-6000 + Windows 11 Pro** targeting **GTA VI (Xbox Series build 1.0.2.1)**.
+
+**This repository contains no game files, keys, executables, or NVIDIA DLSS runtime (`nvngx_dlss.dll`).** You need your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher, or by NVIDIA.
+
+## Upstream Lineage & Attribution
+
+- [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (`5fabb46`, 550 upstream commits merged on branch `rtx5070-portwatch`)
+- [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) (`9b11fac`, `84c5514`, `47bd47b`, `8ecf5ab`, `effe3e3`)
+- [Androtim/MiniVI](https://github.com/Androtim/MiniVI) (#278, #279 / `fd5a420`, #281)
+- [tiadiff/VIctory-NVIDIA-LowStutter](https://github.com/tiadiff/VIctory-NVIDIA-LowStutter) (`dbd6951`)
+- Earlier lineage: [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX) and [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)
+
+## What `rtx5070-portwatch` Adds (All Behind `VICTORY_*` Switches)
+
+- **`2460d6c0` — Merge `trustno1-coder/VIctory-NVIDIA` (`5fabb46`) + Windows 11 `XMemVirtualAlloc` deadlock fix:** Removed the `VirtualAlloc2(NULL)` kernel-search fallthrough in `crates/victory-hle/src/modules/xmem.rs` while `own_search()` is active so `release_title_spare()` runs first, and bumped race retries to `0..16`.
+- **`3d14741e` — Port `readmet3xt-lab/foxhound` (`9b11fac`, `84c5514`, `47bd47b`, `8ecf5ab`, `effe3e3`):** `VICTORY_HOST_FLOAT` / `HOST_NVIDIA` / `ZERO_SIGN` (verified bit-exact on RTX 5070 via `host_forms_give_what_the_spelled_out_ones_give`), `shader_cache.rs` `KEYED` `47 -> 50`, `water_light_writers.rs` + `water_tile_append.rs` + `VICTORY_REPLAY_WATCH_MAX`, best-fit `Ranges::place`, `guard_ahead` / `guard_locked` via `publish_range`, and per-pipeline `Completion` condvar.
+- **`e37a6eac` — Port `Androtim/MiniVI#279` (`fd5a420`):** `VICTORY_CONST_SLOTS_BATCH`, `VICTORY_REFRESH_GATHER`, and `VICTORY_STEPS_GATHER` (`record_gathered` in `cs_5_1`, preserving `scoped_uav_barriers` and `checked_buffer_region`).
+- **`85040809` — Port `Androtim/MiniVI` (#278, #281) & `tiadiff/VIctory-NVIDIA-LowStutter` (`dbd6951`):** Lock-free `kept_raw` / `slots_showing_from_raws` / `ByCopy`, `host_written_snapshot()`, `VICTORY_OFFTHREAD_TRIMS`, `VICTORY_DYNAMIC_SPARES` (`spares_with()`), and `HeapRanges<T>` partitioned into `HEAP_ROUND = 16` buckets.
+
+## 1440p -> 4K DLSS Quality Benchmarks (`release-zen5`)
+
+Measured with `scripts\drops.ps1 -Build release-zen5 -Play '-Res 4k -Dlss quality'` and summarized with `py -3 scripts\run-summary.py` (no frame generation):
+
+| Stage | Frames / Time | FPS (mean / harm / med / min) | >50 ms / >100 ms (longest) | Submit / Card / Thin | Memory (`max_priv` / `min_avail` MB) |
+|---|---|---|---|---|---|
+| Base `rtx5070-v2` (`48cee62a`) | 2287 / 102 s | 22.73 / 21.99 / 23.25 / 15.50 | 19.9% / 1.71% (194 ms) | 21.0 / 37.7 ms / 3.58 us | 29480 / 304 |
+| Merge `nvidia/main` + `xmem` (`2460d6c0`) | 1951 / 103 s | 19.16 / 18.27 / 20.00 / 11.80 | 41.5% / 2.46% (168 ms) | 20.6 / 47.7 ms / 4.27 us | 27992 / — |
+| + `foxhound` (`3d14741e`) | 1967 / 103 s | 19.27 / 18.21 / 20.45 / 10.40 | 40.8% / 2.44% (205 ms) | 21.4 / 47.2 ms / 4.32 us | 28836 / 1302 |
+| `MiniVI#279` OFF (A/B) | 1972 / 103 s | 19.31 / 18.24 / 20.40 / 10.00 | 40.9% / 2.74% (517 ms) | 20.8 / 47.3 ms / 4.38 us | 28162 / 2053 |
+| + `MiniVI#279` ON (`e37a6eac`) | 1950 / 103 s | 19.07 / 18.15 / 19.40 / 11.40 | 41.4% / 2.72% (218 ms) | 21.3 / 47.9 ms / 4.29 us | 27965 / 2552 |
+| Step 4 OFF (A/B) | 1894 / 98 s | 19.76 / 18.79 / 20.50 / 11.60 | 41.2% / 2.06% (192 ms) | 20.4 / 47.1 ms / 4.30 us | 28014 / 3694 |
+| + Step 4 ON (`85040809`) | 1976 / 103 s | 19.57 / 18.64 / 20.70 / 11.30 | 41.2% / 2.43% (204 ms) | 20.8 / 47.1 ms / 4.29 us | 28013 / 1908 |
+| **Final 120 s (`85040809`)** | **2142 / 113 s** | **19.40 / 18.48 / 20.45 / 10.90** | **41.1% / 2.47% (232 ms)** | **21.1 / 47.5 ms / 4.50 us** | **29492 / 2422** |
+
+- **Why card time stepped from `37.7 -> 47.7 ms`:** syncing `VIctory-NVIDIA@5fabb46` added ~10 ms of GPU fidelity passes at 1440p -> 4K (`PS_IntegrateEnvBRDF`, particle light atlas, shadow occlusion). On top of that sync, the ported fork optimizations improved median FPS (`20.00 -> 20.45-20.70`), cut `longest` frame spikes (`517 -> 218 ms` in `MiniVI#279` A/B), and kept 0 crashes and 0 `0x80070057` errors across the 120 s final run (`max_ws_mb 23133`, `min_avail_mb 2422`).
+- See [HANDOFF.md](HANDOFF.md) for the complete command-by-command log and earlier 720p -> 1080p measurements.
+
+---
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
