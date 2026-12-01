@@ -1666,6 +1666,9 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        if resident_sweep() && old.0.filled {
+            sweep_members().remove(&(this as usize));
+        }
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -2378,6 +2381,9 @@ fn hosted_with(
         }
         host.filled = fills(&r.desc);
         if host.filled {
+            if resident_sweep() {
+                sweep_members().insert(this as usize);
+            }
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
         }
@@ -3439,6 +3445,7 @@ pub(crate) fn let_go_idle() {
     // pressure short-circuit it.
     // (A flush also takes copies whose title memory is still mapped.)
     let host_idle = if flush != 0 { None } else { crate::residency::host_texture_idle_ms() };
+    let mut over_line = false;
     let card_rule = match memory {
         // A flush takes every copy idle that long, whatever the line says.
         _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
@@ -3447,6 +3454,7 @@ pub(crate) fn let_go_idle() {
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory);
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
+            over_line = used > line;
             crate::host::vram_keep_below(budget, used, line)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -3539,6 +3547,9 @@ pub(crate) fn let_go_idle() {
                 }
             };
             if let Some((host, _)) = gone {
+                if resident_sweep() {
+                    sweep_members().remove(&at);
+                }
                 r.host.gone.store(true, Relaxed);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -3570,8 +3581,15 @@ pub(crate) fn let_go_idle() {
     // eviction goes on where the last one stopped ([`AgeLook`]).
     let age_parts = budgeted && most != u64::MAX && most > 0 && age_parts_on();
     let mut age_look = age_parts.then(|| AGE_LOOK.lock().unwrap_or_else(|e| e.into_inner()));
+    let age_backed_off = age_parts
+        && age_backoff_on()
+        && !over_line
+        && !unmapped_only
+        && age_look.as_ref().is_some_and(|l| l.backoff_until.is_some_and(|u| fn_began < u));
     let mut age_from = 0;
-    if let Some(look) = age_look.as_mut() {
+    if age_backed_off {
+        // Backed off while below the VRAM line after empty age sweeps; keep `sorted`/`at` intact.
+    } else if let Some(look) = age_look.as_mut() {
         if look.at >= look.sorted.len()
             && let Some(ready) = look.ready.take()
         {
@@ -3581,8 +3599,10 @@ pub(crate) fn let_go_idle() {
         by_age = std::mem::take(&mut look.sorted);
         age_from = look.at.min(by_age.len());
     } else if most != u64::MAX && most > 0 {
+        let members = resident_sweep().then(sweep_members);
+        let eligible = members.as_deref().unwrap_or(&*all);
         if full_scan {
-            for &at in all.iter() {
+            for &at in eligible.iter() {
                 // SAFETY: as below.
                 let r = unsafe { &*(at as *const Resource) };
                 let used = r.host.used.load(Relaxed);
@@ -3592,7 +3612,7 @@ pub(crate) fn let_go_idle() {
             }
         } else {
             let (mut scanned, mut last_at) = (0usize, 0usize);
-            for &at in all.range(FROM.load(Relaxed)..).take(PART) {
+            for &at in eligible.range(FROM.load(Relaxed)..).take(PART) {
                 scanned += 1;
                 last_at = at;
                 // SAFETY: as below.
@@ -3604,6 +3624,7 @@ pub(crate) fn let_go_idle() {
             }
             FROM.store(if scanned == PART { last_at + 1 } else { 0 }, Relaxed);
         }
+        drop(members);
         by_age.sort_unstable();
     }
     lap.lap(3);
@@ -3730,6 +3751,9 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            if resident_sweep() {
+                sweep_members().remove(&at);
+            }
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -3755,10 +3779,26 @@ pub(crate) fn let_go_idle() {
     // (The textures looked at by age, for the sweep's line.)
     let aged = if age_parts { looked } else { by_age.len() };
     if let Some(look) = age_look.as_mut() {
-        look.at = age_from + looked;
-        look.sorted = std::mem::take(&mut by_age);
-        if look.ready.is_none() {
-            age_gather(look, &all, idle_ms);
+        if age_backed_off {
+            if went > 0 || over_line || flush != 0 {
+                look.backoff_secs = 0;
+                look.backoff_until = None;
+            }
+        } else {
+            look.at = age_from + looked;
+            look.sorted = std::mem::take(&mut by_age);
+            if look.ready.is_none() {
+                let members = resident_sweep().then(sweep_members);
+                age_gather(look, members.as_deref().unwrap_or(&*all), idle_ms);
+            }
+            let next = next_age_backoff(look.backoff_secs, went, over_line, u64::from(flush));
+            if age_backoff_on() && !unmapped_only && next > 0 && (looked > 0 || look.at >= look.sorted.len()) {
+                look.backoff_secs = next;
+                look.backoff_until = Some(fn_began + std::time::Duration::from_secs(next));
+            } else if next == 0 {
+                look.backoff_secs = 0;
+                look.backoff_until = None;
+            }
         }
     }
     drop(age_look);
@@ -4786,6 +4826,44 @@ const SWEEP_CARD_LOOK_MS: u64 = 8;
 /// [`SWEEP_CARD_LOOK_MS`] at a time (twice that past the card's budget) from
 /// where the last sweep stopped, so what was found held is not looked at
 /// again until the next list.
+/// Whether the sweep scans only textures that currently hold a filled host
+/// copy (`VICTORY_RESIDENT_SWEEP=0` scans the full texture table instead).
+#[cfg(windows)]
+fn resident_sweep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENT_SWEEP").is_none_or(|v| v != "0"))
+}
+
+/// Leaf lock (`TEXTURES -> made -> SWEEP_MEMBERS`) tracking filled host-copy
+/// textures eligible for idle eviction. Never acquire `TEXTURES` or `made`
+/// while holding this guard.
+#[cfg(windows)]
+fn sweep_members() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    static MEMBERS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    MEMBERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether empty by-age sweeps back off (`2->4->8->16 s`) while VRAM stays at
+/// or below the target line (`VICTORY_AGE_BACKOFF=0` disables backoff).
+#[cfg(windows)]
+fn age_backoff_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AGE_BACKOFF").is_none_or(|v| v != "0"))
+}
+
+/// Computes the next by-age sweep backoff window in seconds.
+#[cfg(any(windows, test))]
+fn next_age_backoff(prev_secs: u64, went: u64, over_line: bool, flush: u64) -> u64 {
+    if went > 0 || over_line || flush != 0 {
+        0
+    } else if prev_secs == 0 {
+        2
+    } else {
+        (prev_secs * 2).min(16)
+    }
+}
+
 #[cfg(windows)]
 #[derive(Default)]
 struct AgeLook {
@@ -4798,6 +4876,9 @@ struct AgeLook {
     /// Gone through, oldest first, up to `at`.
     sorted: Vec<(u64, usize)>,
     at: usize,
+    /// Skip empty age-sweep passes until this deadline while under the line.
+    backoff_until: Option<std::time::Instant>,
+    backoff_secs: u64,
 }
 
 #[cfg(windows)]
@@ -4807,6 +4888,8 @@ static AGE_LOOK: std::sync::Mutex<AgeLook> = std::sync::Mutex::new(AgeLook {
     ready: None,
     sorted: Vec::new(),
     at: 0,
+    backoff_until: None,
+    backoff_secs: 0,
 });
 
 /// Whether the look by age goes a part at a time (`VICTORY_AGE_PARTS=0`: not).
@@ -5748,7 +5831,12 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
-            textures().remove(&address);
+            let mut all = textures();
+            all.remove(&address);
+            if resident_sweep() {
+                sweep_members().remove(&address);
+            }
+            drop(all);
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -9563,5 +9651,17 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!((footprint.Footprint.Width, footprint.Footprint.Height), (16, 16));
         }
         assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
+    }
+
+    #[test]
+    fn next_age_backoff_doubles_and_resets() {
+        assert_eq!(next_age_backoff(0, 0, false, 0), 2);
+        assert_eq!(next_age_backoff(2, 0, false, 0), 4);
+        assert_eq!(next_age_backoff(4, 0, false, 0), 8);
+        assert_eq!(next_age_backoff(8, 0, false, 0), 16);
+        assert_eq!(next_age_backoff(16, 0, false, 0), 16);
+        assert_eq!(next_age_backoff(8, 1, false, 0), 0);
+        assert_eq!(next_age_backoff(8, 0, true, 0), 0);
+        assert_eq!(next_age_backoff(8, 0, false, 1), 0);
     }
 }

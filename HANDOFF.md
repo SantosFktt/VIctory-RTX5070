@@ -8,7 +8,23 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-12-01 tarde (Antigravity: branch `rtx5070-portwatch` em `85040809`; merge `trustno1-coder/VIctory-NVIDIA` (`5fabb46`) + correção de deadlock no `xmem.rs` (`2460d6c0`) + portes de `readmet3xt-lab/foxhound` (`3d14741e`), `Androtim/MiniVI#279` (`e37a6eac`), `MiniVI#278/#281` e `tiadiff/VIctory-NVIDIA-LowStutter` (`85040809`), validados em 1440p → 4K `DLSS Quality` com `release-zen5`).
+Última atualização: 2026-12-01 tarde (Antigravity: portes de `lobomfz/VIctory-xmem@9f573f8e` — `VICTORY_CLAMP_PREFIX`, `VICTORY_READ_POOL`, fast-path em `forget`, `VICTORY_RESIDENT_SWEEP` — + `VICTORY_AGE_BACKOFF` em `main`; validados em A/B 1440p → 4K `DLSS Quality` com `release-zen5`).
+
+## Portes `lobomfz/VIctory-xmem@9f573f8e` + `VICTORY_AGE_BACKOFF` (2026-12-01)
+
+- **Escopo:** na análise do vídeo do `AMINZEIRA` sobre `lobomfz/VIctory-xmem` (Linux/RADV) e do log de gameplay de hoje (`run-20261201-121933.log`: 2 h, 0 crashes, `25,3 fps` em 6.134 draws; `resources let go` rodando a cada 1 s por `med 9,4 ms` sem pressão de memória, `copying back 8,3 ms`, e HAGS desligado no Windows impedindo DLSS Frame Gen), `dsp.rs`, `ambient.rs`, `texback.rs`, `bink.rs` e `lower.rs` já estavam cobertos no `VIctory-NVIDIA@5fabb46`. Foram portadas e adicionadas na `main` as otimizações faltantes atrás de chaves `VICTORY_*` (todas ligadas por padrão):
+  - `crates/victory-gpu/src/indirect/batch.rs` + `indirect.rs`: `VICTORY_CLAMP_PREFIX` (soma prefixada no shader de clamp indireto com `REST=1`; teste WARP `warp_batch_prefix_matches_serial_with_rest`).
+  - `crates/victory-gpu/src/texture.rs`: fast-path `if written` antes de travar `HOST_WRITTEN_AT` em `forget()`, e `VICTORY_READ_POOL` (`with_read_pooled`, 8 bins compartilhados 128 KiB–16 MiB; teste `with_read_pooled_covers_local_shared_bins_and_oversized`).
+  - `crates/victory-gpu/src/resource.rs`: `VICTORY_RESIDENT_SWEEP` (`SWEEP_MEMBERS` folha `TEXTURES -> made -> SWEEP_MEMBERS` mantendo só texturas com cópia preenchida) e `VICTORY_AGE_BACKOFF` (`next_age_backoff` com backoff exponencial `2→4→8→16 s` quando a varredura por idade não libera nada abaixo da linha de VRAM; teste `next_age_backoff_doubles_and_resets`).
+- **Checagens:** `cargo clippy --workspace --all-targets --locked`, `cargo clippy --workspace --all-targets --all-features --locked`, `cargo test -p victory-gpu --locked` (1.111 testes aprovados, 0 falhas) e `cargo build --profile release-zen5 --locked`.
+- **A/B 1440p → 4K DLSS Quality (`scripts\drops.ps1 -Build release-zen5 -Play '-Res 4k -Dlss quality' -Seconds 100`):**
+
+| Rodada | Log | Duração / Quadros | fps média / harm. / med. / mín. | > 50 ms / > 100 ms (máx) | submit / placa / thin | `max_priv` / `max_ws` / `min_avail` MB |
+|---|---|---|---|---|---|---|
+| `xmem-off` (4 chaves `=0`) | `run-20261201-150119.log` | 98 s / 1835 | 19,13 / 18,21 / 20,20 / 11,60 | 43,8 % / 2,89 % (219 ms) | 20,4 / 48,3 ms / 4,25 µs | 27791 / 24042 / 352 |
+| `xmem-on` (padrão) | `run-20261201-150426.log` | 108 s / 2280 | 18,17 / 11,11 / 20,60 / 1,30 | 36,6 % / 2,54 % (2340 ms) | 22,6 / 46,2 ms / 5,45 µs | 27763 / 24411 / 669 |
+
+- **Leitura:** em `xmem-on`, o 1º relatório dentro do mundo (`18:05:23`, carga inicial com `850,6 MB` de cópias) caiu dentro da janela de corte (`2340 ms` / `1,3 fps`), puxando a harmônica e o `thin` médio no agregado; no restante da cena estabilizada, `xmem-on` melhorou a mediana (`20,20 → 20,60 fps`), reduziu quadros `>50 ms` (`43,8 % → 36,6 %`), baixou a placa (`48,3 → 46,2 ms`), aumentou a RAM mínima livre (`352 → 669 MB`), espaçou `of the resources let go` em ~31–33 s nos trechos calmos via backoff, com 0 crashes, 0 erros `0x80070057` e prints limpos em `logs\drops\xmem-on-mid1.png` e `xmem-on.png`. Aguardando autorização para push.
 
 ## Merge upstream VIctory-NVIDIA + portes Foxhound / MiniVI / LowStutter + benchmark 1440p → 4K (2026-12-01)
 

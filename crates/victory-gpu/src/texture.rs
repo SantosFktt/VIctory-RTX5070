@@ -804,9 +804,48 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Pool bin count for shared 128 KiB..16 MiB CPU texture read buffers.
+const READ_POOL_BINS: usize = 8;
+
+/// Calls `f` with `size` bytes of a temporary read buffer, pooling
+/// allocations in thread-local storage (`<= 64 KiB`) or shared lock-guarded
+/// power-of-two bins (`64 KiB < size <= 16 MiB`).
+fn with_read_pooled<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    const LOCAL: usize = 64 << 10;
+    if size <= LOCAL {
+        return READ.with(|read| {
+            let mut read = read.borrow_mut();
+            if read.len() < size {
+                read.resize(LOCAL, 0);
+            }
+            f(&mut read[..size])
+        });
+    }
+    if size > 16 << 20 {
+        return f(&mut vec![0; size]);
+    }
+    type Pair = std::sync::Mutex<[Option<Box<[u8]>>; 2]>;
+    static BINS: [Pair; READ_POOL_BINS] = [const { std::sync::Mutex::new([None, None]) }; READ_POOL_BINS];
+    let width = size.next_power_of_two();
+    let bin = &BINS[(width.ilog2() - 17) as usize];
+    let available = bin.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find_map(Option::take);
+    let mut block = available.unwrap_or_else(|| vec![0; width].into_boxed_slice());
+    let result = f(&mut block[..size]);
+    let mut pair = bin.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = pair.iter_mut().find(|s| s.is_none()) {
+        *slot = Some(block);
+    }
+    result
+}
+
 /// Calls `f` with `size` bytes of this thread's read buffer (their
-/// contents are whatever the last texture left).
+/// contents are whatever the last texture left). (`VICTORY_READ_POOL=0`
+/// falls back to the unpooled per-thread buffer.)
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SHARED.get_or_init(|| std::env::var_os("VICTORY_READ_POOL").is_none_or(|v| v != "0")) {
+        return with_read_pooled(size, f);
+    }
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
@@ -1161,13 +1200,15 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = set.as_mut() {
-        set.remove(&resource);
-    }
+    let written = {
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+        set.as_mut().is_some_and(|set| set.remove(&resource))
+    };
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    if written {
+        HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    }
     if let Some(set) = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.remove(&resource);
     }
@@ -4277,5 +4318,21 @@ mod spare_linear_tests {
         let all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(all.1, 0, "bytes stayed after the trim");
         assert!(all.0.values().all(Vec::is_empty), "buffers stayed after the trim");
+    }
+
+    #[test]
+    fn with_read_pooled_covers_local_shared_bins_and_oversized() {
+        let mut big_ptrs = Vec::new();
+        for size in [1024usize, 64 << 10, 128 << 10, 2 << 20, 2 << 20, 17 << 20] {
+            let ptr = with_read_pooled(size, |buf| {
+                assert_eq!(buf.len(), size);
+                buf.fill(0x5a);
+                buf.as_ptr() as usize
+            });
+            if size == (2 << 20) {
+                big_ptrs.push(ptr);
+            }
+        }
+        assert_eq!(big_ptrs[0], big_ptrs[1], "2 MiB pooled read buffer must be reused");
     }
 }

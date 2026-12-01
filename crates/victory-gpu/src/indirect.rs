@@ -323,10 +323,21 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
-/// The clamp compiled from `source` (ours, or in the benchmark the one it
-/// replaced).
-fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_card(device)), rest());
+/// Whether [`batch`] charges group-wide budget in a single prefix pass
+/// (`VICTORY_CLAMP_PREFIX=0` disables it for A/B testing). Only active when
+/// `REST` is enabled because prefix totals match `REST=1` overflow semantics.
+fn clamp_prefix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_PREFIX").is_none_or(|v| v != "0"))
+}
+
+fn make_from_with(device: &ID3D12Device, source: &str, rest_val: u32, prefix: bool) -> windows::core::Result<Clamp> {
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define PREFIX {}\n{source}",
+        widest(wide_card(device)),
+        rest_val,
+        u8::from(rest_val != 0 && prefix),
+    );
     // The system's compiler, else DXC (`crate::hlsl`): Wine's builtin
     // d3dcompiler_47 refuses this shader's raw buffer loads, and without it
     // every indirect draw and dispatch is dropped (kc/nvidia).
@@ -347,6 +358,12 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         crate::host::name(&pso, || crate::replay::play::CLAMP.into());
         Ok(Clamp { root, pso })
     }
+}
+
+/// The clamp compiled from `source` (ours, or in the benchmark the one it
+/// replaced).
+fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    make_from_with(device, source, rest(), clamp_prefix())
 }
 
 /// Minimum record byte stride for a supported PC indirect argument `kind`.
@@ -4047,6 +4064,78 @@ void main() {
         };
         assert_eq!(total_hits, 7, "both GPU-written indirect records (3 + 4) must run");
         assert_eq!(spent, 7 * 64, "both back-to-back clamps must charge the shared budget");
+    }
+
+    /// With `REST=1`, `PREFIX=1` must produce the exact same clamped output and
+    /// refused-record count as `PREFIX=0` for both fitting and overflowing batches.
+    #[test]
+    fn warp_batch_prefix_matches_serial_with_rest() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const BUDGET: u32 = 1 << 27;
+        for (times, records, filled) in [(1u32, 3u64, 2usize), (2, 1, 1), (1, 1, 1), (3, 1, 0)] {
+            let mut results = Vec::new();
+            for prefix in [false, true] {
+                let pass = make_from_with(&warp.device, batch::SOURCE, 1, prefix)
+                    .expect("the batched clamp must compile on WARP");
+                let (_src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
+                let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+                let (back, back_ptr, _) = warp.shared_buffer(1024);
+                let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+                let dst = warp.default_uav(64 << 10);
+                // SAFETY: mapped buffers, which the list has not read yet.
+                let mut table = unsafe {
+                    std::ptr::write_bytes(budget_ptr, 0, 256);
+                    std::ptr::write_bytes(back_ptr, 0, 1024);
+                    batch::Table::new(table_ptr, 0, [1, 0, 0, 0])
+                };
+                // SAFETY: source buffer holds at least `records` 16-byte draw records.
+                unsafe {
+                    for r in 0..records {
+                        for (w, word) in [1u32 << 22, 16, 5, 6].into_iter().enumerate() {
+                            src_ptr.cast::<u32>().add(r as usize * 4 + w).write_volatile(word);
+                        }
+                    }
+                }
+                for _ in 0..times {
+                    for r in 0..records {
+                        assert_eq!(table.place(1, r * 16, 0), Some(r * u64::from(batch::SLOT)));
+                    }
+                }
+                // SAFETY: open list; transitions match initial resource states.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(
+                        &_budget,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+                batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), (&_budget, budget_gpu), (&[&_src], [src_gpu; 4]), table_gpu, true);
+                // SAFETY: open list; copy outputs and budget counters back.
+                unsafe {
+                    warp.list.ResourceBarrier(&[
+                        transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(&_budget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    ]);
+                    warp.list.CopyBufferRegion(&back, 0, &dst, 0, 256);
+                    warp.list.CopyBufferRegion(&back, 512, &_budget, 0, 16);
+                }
+                warp.submit_and_wait();
+                // SAFETY: the list has finished; mapped readback pointers are readable.
+                let (spent, refused, out): (u32, u32, Vec<u32>) = unsafe {
+                    (
+                        back_ptr.byte_add(512).cast::<u32>().read_volatile(),
+                        back_ptr.byte_add(524).cast::<u32>().read_volatile(),
+                        (0..records as usize).map(|r| back_ptr.cast::<u32>().add(r * batch::SLOT as usize / 4).read_volatile()).collect(),
+                    )
+                };
+                assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled);
+                assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+                results.push((spent, refused, out));
+            }
+            assert_eq!(results[0], results[1], "PREFIX=0 vs PREFIX=1 mismatch for {times}x{records}");
+        }
     }
 }
 

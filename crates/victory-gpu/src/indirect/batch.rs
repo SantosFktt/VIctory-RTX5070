@@ -45,6 +45,9 @@ static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[64];
 groupshared uint fits[64];
+#if PREFIX
+groupshared uint group_start;
+#endif
 groupshared uint largest_asked;
 groupshared uint all_asked;
 uint load(uint source, uint at) {
@@ -118,6 +121,32 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
+#if PREFIX
+        uint total = 0;
+        uint biggest = 0;
+        for (uint j = 0; j < n; j++) {
+            uint c = costs[j];
+            biggest = max(biggest, c);
+            total = min(BUDGET + 1u, total + c);
+            fits[j] = total;
+        }
+        uint before = 0;
+        if (total > 0) {
+            budget.InterlockedOr(0, 0, before);
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, min(BUDGET, before + total), prev);
+                if (prev == before) break;
+                before = prev;
+            }
+        }
+        group_start = before;
+        if (biggest >= (1u << 22)) {
+            uint told;
+            budget.InterlockedMax(16, biggest, told);
+        }
+#else
         uint before;
         budget.InterlockedOr(0, 0, before);
         [allow_uav_condition]
@@ -158,6 +187,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (biggest >= (1u << 22)) {
             budget.InterlockedMax(16, biggest, told);
         }
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && n > 0 && all_asked > 0) {
@@ -168,7 +198,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
+#if PREFIX
+    if (cost > 0 && fits[gi] > BUDGET - group_start) {
+        uint told;
+        budget.InterlockedAdd(12, 1, told);
+#else
     if (fits[gi] == 0) {
+#endif
         record[0] = 0;
         record[1] = 0;
         if (kind > 1) {
