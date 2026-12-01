@@ -10,14 +10,17 @@ A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer 
 - [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) (`9b11fac`, `84c5514`, `47bd47b`, `8ecf5ab`, `effe3e3`)
 - [Androtim/MiniVI](https://github.com/Androtim/MiniVI) (#278, #279 / `fd5a420`, #281)
 - [tiadiff/VIctory-NVIDIA-LowStutter](https://github.com/tiadiff/VIctory-NVIDIA-LowStutter) (`dbd6951`)
+- [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (`9f573f8e`)
 - Earlier lineage: [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX) and [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)
 
-## What `rtx5070-portwatch` Adds (All Behind `VICTORY_*` Switches)
+## What `main` Adds (All Behind `VICTORY_*` Switches)
 
 - **`2460d6c0` — Merge `trustno1-coder/VIctory-NVIDIA` (`5fabb46`) + Windows 11 `XMemVirtualAlloc` deadlock fix:** Removed the `VirtualAlloc2(NULL)` kernel-search fallthrough in `crates/victory-hle/src/modules/xmem.rs` while `own_search()` is active so `release_title_spare()` runs first, and bumped race retries to `0..16`.
 - **`3d14741e` — Port `readmet3xt-lab/foxhound` (`9b11fac`, `84c5514`, `47bd47b`, `8ecf5ab`, `effe3e3`):** `VICTORY_HOST_FLOAT` / `HOST_NVIDIA` / `ZERO_SIGN` (verified bit-exact on RTX 5070 via `host_forms_give_what_the_spelled_out_ones_give`), `shader_cache.rs` `KEYED` `47 -> 50`, `water_light_writers.rs` + `water_tile_append.rs` + `VICTORY_REPLAY_WATCH_MAX`, best-fit `Ranges::place`, `guard_ahead` / `guard_locked` via `publish_range`, and per-pipeline `Completion` condvar.
 - **`e37a6eac` — Port `Androtim/MiniVI#279` (`fd5a420`):** `VICTORY_CONST_SLOTS_BATCH`, `VICTORY_REFRESH_GATHER`, and `VICTORY_STEPS_GATHER` (`record_gathered` in `cs_5_1`, preserving `scoped_uav_barriers` and `checked_buffer_region`).
 - **`85040809` — Port `Androtim/MiniVI` (#278, #281) & `tiadiff/VIctory-NVIDIA-LowStutter` (`dbd6951`):** Lock-free `kept_raw` / `slots_showing_from_raws` / `ByCopy`, `host_written_snapshot()`, `VICTORY_OFFTHREAD_TRIMS`, `VICTORY_DYNAMIC_SPARES` (`spares_with()`), and `HeapRanges<T>` partitioned into `HEAP_ROUND = 16` buckets.
+- **`f78dd5b0` — Port `lobomfz/VIctory-xmem` (`9f573f8e`) + `VICTORY_AGE_BACKOFF`:** `VICTORY_CLAMP_PREFIX` in `indirect/batch.rs`, `if written` fast-path + `VICTORY_READ_POOL` in `texture.rs`, and `VICTORY_RESIDENT_SWEEP` + `VICTORY_AGE_BACKOFF` (`2->4->8->16 s`) in `resource.rs`.
+- **`scripts/play-5070.ps1` regression fix:** Explicitly sets `VICTORY_SAMPLED_MARKS=0` (overriding `play-nvidia.ps1`'s default `1` when `VICTORY_SLOT_EVICT=0`), sets `VICTORY_CARD_ALL=0`, and restores `VICTORY_ALLOC_CACHE=1`.
 
 ## 1440p -> 4K DLSS Quality Benchmarks (`release-zen5`)
 
@@ -33,8 +36,11 @@ Measured with `scripts\drops.ps1 -Build release-zen5 -Play '-Res 4k -Dlss qualit
 | Step 4 OFF (A/B) | 1894 / 98 s | 19.76 / 18.79 / 20.50 / 11.60 | 41.2% / 2.06% (192 ms) | 20.4 / 47.1 ms / 4.30 us | 28014 / 3694 |
 | + Step 4 ON (`85040809`) | 1976 / 103 s | 19.57 / 18.64 / 20.70 / 11.30 | 41.2% / 2.43% (204 ms) | 20.8 / 47.1 ms / 4.29 us | 28013 / 1908 |
 | **Final 120 s (`85040809`)** | **2142 / 113 s** | **19.40 / 18.48 / 20.45 / 10.90** | **41.1% / 2.47% (232 ms)** | **21.1 / 47.5 ms / 4.50 us** | **29492 / 2422** |
+| + `VIctory-xmem` + `AGE_BACKOFF` (`f78dd5b0`, `SAMPLED_MARKS=1`) | 2280 / 108 s | 18.17 / 11.11 / 20.60 / 1.30 | 36.6% / 2.54% (2340 ms) | 22.6 / 46.2 ms / 5.45 us | 27763 / 669 |
+| `VICTORY_SAMPLED_MARKS=0` (`nosampled-4k`) | 1988 / 98 s | 20.16 / 12.91 / 21.50 / 1.70 | 29.0% / 1.66% (3206 ms) | 23.0 / 45.0 ms / 5.57 us | 28485 / 558 |
+| **`SAMPLED_MARKS=0` + `CARD_ALL=0` + `ALLOC_CACHE=1`** | **2184 / 103 s** | **21.46 / 20.48 / 22.75 / 12.50** | **29.3% / 1.79% (182 ms)** | **18.8 / 41.8 ms / 4.11 us** | **28160 / 910** |
 
-- **Why card time stepped from `37.7 -> 47.7 ms`:** syncing `VIctory-NVIDIA@5fabb46` added ~10 ms of GPU fidelity passes at 1440p -> 4K (`PS_IntegrateEnvBRDF`, particle light atlas, shadow occlusion). On top of that sync, the ported fork optimizations improved median FPS (`20.00 -> 20.45-20.70`), cut `longest` frame spikes (`517 -> 218 ms` in `MiniVI#279` A/B), and kept 0 crashes and 0 `0x80070057` errors across the 120 s final run (`max_ws_mb 23133`, `min_avail_mb 2422`).
+- **Why post-sync runs were ~3.5 fps slower before the fix:** `scripts/play-nvidia.ps1` enabled `VICTORY_SAMPLED_MARKS=1` by default (atomic `InterlockedOr` UAV writes on every heap texture sample in translated shaders while `VICTORY_SLOT_EVICT=0` in `play-5070.ps1`), and the sync had set `VICTORY_CARD_ALL=1` and `VICTORY_ALLOC_CACHE=0`. Fixing those three defaults dropped `submit` to `18.8 ms` (faster than pre-sync `21.0 ms`), cut `card` from `48.3 -> 41.8 ms`, reduced `longest` frame spikes to `182 ms` (`<` baseline `194 ms`), and restored median FPS to `22.75` (`0` crashes, `0` `0x80070057`).
 - See [HANDOFF.md](HANDOFF.md) for the complete command-by-command log and earlier 720p -> 1080p measurements.
 
 ---

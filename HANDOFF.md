@@ -8,7 +8,26 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-12-01 tarde (Antigravity: portes de `lobomfz/VIctory-xmem@9f573f8e` — `VICTORY_CLAMP_PREFIX`, `VICTORY_READ_POOL`, fast-path em `forget`, `VICTORY_RESIDENT_SWEEP` — + `VICTORY_AGE_BACKOFF` em `main`; validados em A/B 1440p → 4K `DLSS Quality` com `release-zen5`).
+Última atualização: 2026-12-01 fim da tarde (Antigravity: causa raiz da regressão de ~10 ms após o sync encontrada e corrigida em `scripts/play-5070.ps1` — `VICTORY_SAMPLED_MARKS=0`, `VICTORY_CARD_ALL=0`, `VICTORY_ALLOC_CACHE=1`; 1440p → 4K `DLSS Quality` recuperado para **21,46 fps média / 22,75 med.**, `submit 18,8 ms`, `card 41,8 ms`, `longest 182 ms`).
+
+## Correção da regressão pós-sync (`VICTORY_SAMPLED_MARKS=0`, `CARD_ALL=0`, `ALLOC_CACHE=1`) (2026-12-01)
+
+- **Diagnóstico (`48cee62a:play-foxhound.ps1` × `2460d6c0:play-nvidia.ps1`):**
+  - A linha 396 de `scripts/play-nvidia.ps1` passou a ligar **`VICTORY_SAMPLED_MARKS=1`** por padrão (escrevendo `InterlockedOr` em `u<SLOT_SAMPLED>` a cada sample do heap em todos os shaders traduzidos), mesmo com `VICTORY_SLOT_EVICT=0` no `play-5070.ps1`.
+  - Além disso, o bloco do sync havia trocado `VICTORY_ALLOC_CACHE` para `0` e ligado `VICTORY_CARD_ALL=1` (que duplica cópias recusadas em RAM do sistema).
+- **Mudança em `scripts/play-5070.ps1` + reaquecimento (`-WarmUsed`):**
+  - Adicionado `VICTORY_SAMPLED_MARKS='0'`, restaurado `VICTORY_ALLOC_CACHE='1'` e desligado `VICTORY_CARD_ALL='0'`.
+  - Reaquecido `release-zen5` em `run-20261201-155420.log` (`victory-nvidia-20261201-155420.log`: `3420 made in 243 s`, `0` erros, `VICTORY_SAMPLED_MARKS=0` verificado).
+- **Comparativo 1440p → 4K DLSS Quality (`scripts\drops.ps1 -Build release-zen5 -Play '-Res 4k -Dlss quality' -Seconds 100`):**
+
+| Rodada | Log | Duração / Quadros | fps média / harm. / med. / mín. | > 50 ms / > 100 ms (longest) | submit / placa / thin | `max_priv` / `max_ws` / `min_avail` MB |
+|---|---|---|---|---|---|---|
+| Base pré-sync (`48cee62a`) | `run-20261201-084616.log` | 102 s / 2287 | 22,73 / 21,99 / 23,25 / 15,50 | 19,9 % / 1,71 % (194 ms) | 21,0 / 37,7 ms / 3,58 µs | 29480 / 28393 / 304 |
+| Com `f78dd5b0` + `SAMPLED_MARKS=1` (`xmem-on`) | `run-20261201-150426.log` | 108 s / 2280 | 18,17 / 11,11 / 20,60 / 1,30 | 36,6 % / 2,54 % (2340 ms) | 22,6 / 46,2 ms / 5,45 µs | 27763 / 24411 / 669 |
+| `VICTORY_SAMPLED_MARKS=0` (`nosampled-4k`) | `run-20261201-155853.log` | 98 s / 1988 | 20,16 / 12,91 / 21,50 / 1,70 | 29,0 % / 1,66 % (3206 ms) | 23,0 / 45,0 ms / 5,57 µs | 28485 / 24443 / 558 |
+| **`SAMPLED_MARKS=0` + `CARD_ALL=0` + `ALLOC_CACHE=1`** | `run-20261201-160242.log` | **103 s / 2184** | **21,46 / 20,48 / 22,75 / 12,50** | **29,3 % / 1,79 % (182 ms)** | **18,8 / 41,8 ms / 4,11 µs** | **28160 / 24389 / 910** |
+
+- **Resultado:** `submit` caiu para **`18,8 ms`** (abaixo dos `21,0 ms` da base `48cee62a`), `longest` caiu para **`182 ms`** (também abaixo dos `194 ms`), a mediana voltou para **`22,75 fps`** (`card 41,8 ms`), `sweeps >= 8 ms` ficaram em apenas `6` (`máx 11,2 ms`), 0 crashes, 0 `0x80070057` e prints limpos em `logs\drops\nosampled-4k-mid1.png`, `nosampled-4k.png` e `nosampled-nocardall-4k.png`. Nota: não foi a fidelidade do `5fabb46` que causou os +10 ms, e sim `SAMPLED_MARKS=1` + `CARD_ALL=1` + `ALLOC_CACHE=0`.
 
 ## Portes `lobomfz/VIctory-xmem@9f573f8e` + `VICTORY_AGE_BACKOFF` (2026-12-01)
 
