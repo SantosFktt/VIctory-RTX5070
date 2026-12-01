@@ -1,6 +1,6 @@
 # Starts the title tuned for this PC: Ryzen 7 9800X3D (8 cores / 16 threads, one CCD),
 # NVIDIA GeForce RTX 5070 12 GB, 32 GB RAM, 1920x1080 display (125% scaling).
-# Wraps scripts\play-foxhound.ps1 (v2026.11.29.05+ base) with 1080p Series X output,
+# Wraps scripts\play-nvidia.ps1 (v2026.12.01+ base) with 1080p Series X output,
 # RTX adapter pinning, borderless fullscreen, and local logs.
 #   scripts\play-5070.ps1
 #   scripts\play-5070.ps1 -Res 1440 -FrameGen -FrameGenX 2
@@ -97,7 +97,8 @@ $moreMap = [ordered]@{
     VICTORY_STORE_BESIDE           = '1'
     VICTORY_CARD_CPU_HEAP          = '1'
     VICTORY_RYZEN_PREP             = '1'
-    VICTORY_ALLOC_CACHE            = '1'
+    VICTORY_ALLOC_CACHE            = '0'
+    VICTORY_PIPELINE_WORKERS       = '6'
     VICTORY_CARD_STEPS_FAST        = '1'
     VICTORY_ROOT_SAME              = '1'
     VICTORY_TABLE_SAME             = '1'
@@ -110,6 +111,15 @@ $moreMap = [ordered]@{
     VICTORY_QUIET_WAITS            = '1'
     VICTORY_GROUP_WAITS            = 'ended'
     VICTORY_INDIRECT_BATCH         = '3'
+    # Upstream 2026-11-30..12-01 safe bench switches (PR #3850, c71899d without UNIFIED_BACK/COMPILE_MEMORY=0):
+    VICTORY_MAP_ONCE               = '1'
+    VICTORY_CARD_ALL               = '1'
+    VICTORY_UAV_FOLD               = '1'
+    VICTORY_WAIT_SHARE             = '1'
+    VICTORY_LAZY_COMPARE_MB        = '64'
+    VICTORY_LAZY_NARROW            = '1'
+    VICTORY_CARD_CPU_FILE          = '1'
+    VICTORY_TEXTURE_SOFT_MB        = '3000'
 }
 if ($NoMenu) {
     $moreMap.VICTORY_FULLSCREEN = '1'
@@ -162,5 +172,5 @@ if ($Preload)  { $fhArgs.Preload  = $true }
 if ($WarmUsed) { $fhArgs.WarmUsed = $true }
 if ($NoMenu)   { $fhArgs.NoMenu   = $true }
 
-& (Join-Path $PSScriptRoot 'play-foxhound.ps1') @fhArgs
+& (Join-Path $PSScriptRoot 'play-nvidia.ps1') @fhArgs
 exit $LASTEXITCODE
