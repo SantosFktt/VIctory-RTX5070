@@ -2272,7 +2272,9 @@ fn give_back(v: Vec<u8>) {
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.idle.split_off(kept);
     drop(pool);
-    drop(gone);
+    if !gone.is_empty() {
+        crate::host::reap_aside(gone);
+    }
 }
 
 /// Reclaim idle snapshots under ordinary pressure while keeping recently used
@@ -2283,7 +2285,9 @@ pub(crate) fn trim_snapshot_pool(pressured: bool) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let gone = pool.sweep(crate::host::coarse_ms(), pressured, critical);
     drop(pool);
-    drop(gone);
+    if !gone.is_empty() {
+        crate::host::reap_aside(gone);
+    }
 }
 
 #[cfg(test)]

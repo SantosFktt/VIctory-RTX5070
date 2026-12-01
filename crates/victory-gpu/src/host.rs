@@ -1063,14 +1063,12 @@ pub(crate) fn sweep_idle() -> bool {
     crate::asked_for!("VICTORY_SWEEP_IDLE")
 }
 
-/// Drops `object` on the reaper thread with [`sweep_idle`] (below normal priority: a destruction
-/// that takes the kernel tens of milliseconds then holds up no frame); here otherwise. For what
-/// nothing names any more (no list, no slot, no map), so when it goes does not matter.
-pub(crate) fn reap<T: 'static>(object: T) {
-    if !sweep_idle() {
-        drop(object);
-        return;
-    }
+pub(crate) fn offthread_trims() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OFFTHREAD_TRIMS").is_none_or(|v| v != "0"))
+}
+
+fn send_to_reaper<T: 'static>(object: T) {
     static REAPER: OnceLock<Option<std::sync::mpsc::Sender<Retired>>> = OnceLock::new();
     let reaper = REAPER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Retired>();
@@ -1092,6 +1090,27 @@ pub(crate) fn reap<T: 'static>(object: T) {
         Some(tx) => drop(tx.send(Retired::Any(Box::new(object)))),
         None => drop(object),
     }
+}
+
+/// Drops `object` on the reaper thread when [`offthread_trims`] is on
+/// (ported from `Androtim/MiniVI#278`), or synchronously when disabled.
+pub(crate) fn reap_aside<T: 'static>(object: T) {
+    if offthread_trims() {
+        send_to_reaper(object);
+    } else {
+        drop(object);
+    }
+}
+
+/// Drops `object` on the reaper thread with [`sweep_idle`] (below normal priority: a destruction
+/// that takes the kernel tens of milliseconds then holds up no frame); here otherwise. For what
+/// nothing names any more (no list, no slot, no map), so when it goes does not matter.
+pub(crate) fn reap<T: 'static>(object: T) {
+    if !sweep_idle() {
+        drop(object);
+        return;
+    }
+    send_to_reaper(object);
 }
 
 /// Once a second at info: the process's committed memory and the card's
@@ -3858,8 +3877,10 @@ fn give_chunks_to(chunks: Vec<(Chunk, u64)>, shared: bool) {
             }
         }
     }
-    // Freed outside the lock.
-    drop(freed);
+    // Freed outside the lock (and off-thread when `VICTORY_OFFTHREAD_TRIMS` is active).
+    if !freed.is_empty() {
+        reap_aside(freed);
+    }
 }
 
 /// [`give_chunks`] for a list whose submission has landed but which is reset only after the
@@ -3928,8 +3949,10 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
             freed.push(chunk);
         }
     }
-    // Freed outside the lock.
-    drop(freed);
+    // Freed outside the lock (and off-thread when `VICTORY_OFFTHREAD_TRIMS` is active).
+    if !freed.is_empty() {
+        reap_aside(freed);
+    }
 }
 
 /// Under memory pressure: the kept copy sources down to [`SPARE_MOST`] of
@@ -4044,7 +4067,7 @@ pub fn trim_spare_chunks() -> u64 {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    reap_aside(freed);
     bytes
 }
 

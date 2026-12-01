@@ -953,18 +953,24 @@ fn heap_spread() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPREAD").is_none_or(|v| v != "0"))
 }
 
+/// Sentinel in [`HeapRanges::index`] for slots with no active buffer range.
+const EMPTY_RANGE_POS: u32 = u32::MAX;
+
 /// The host copy and range the buffer view of each of a heap's slots reads
-/// ([`State::heap_buffers`]), by slot.
+/// ([`State::heap_buffers`]), packed densely per `slot % HEAP_ROUND` bucket so
+/// `forget_part` clears one contiguous bucket directly (`tiadiff/VIctory-NVIDIA-LowStutter`
+/// `dbd6951`).
 struct HeapRanges<T> {
-    /// Index into `dense` per slot (`u32::MAX` = empty).
+    parts: [Vec<(u32, (T, u64, u64))>; HEAP_ROUND as usize],
     index: Vec<u32>,
-    /// Tightly packed `(slot, (T, from, to))` for active slots only.
-    dense: Vec<(u32, (T, u64, u64))>,
 }
 
 impl<T> Default for HeapRanges<T> {
     fn default() -> Self {
-        Self { index: Vec::new(), dense: Vec::new() }
+        Self {
+            parts: std::array::from_fn(|_| Vec::new()),
+            index: Vec::new(),
+        }
     }
 }
 
@@ -980,68 +986,90 @@ pub(crate) struct BufferSweep {
 
 impl<T> HeapRanges<T> {
     fn clear(&mut self) {
-        self.index.fill(u32::MAX);
-        self.dense.clear();
-    }
-
-    fn remove(&mut self, slot: usize) {
-        if slot >= self.index.len() {
-            return;
-        }
-        let idx = self.index[slot];
-        if idx == u32::MAX {
-            return;
-        }
-        self.index[slot] = u32::MAX;
-        let idx = idx as usize;
-        self.dense.swap_remove(idx);
-        if let Some((moved_slot, _)) = self.dense.get(idx) {
-            self.index[*moved_slot as usize] = idx as u32;
+        for bucket in &mut self.parts {
+            for &(slot, _) in bucket.iter() {
+                self.index[slot as usize] = EMPTY_RANGE_POS;
+            }
+            bucket.clear();
         }
     }
 
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
-        let slot_idx = slot as usize;
-        let Some(range) = range else {
-            self.remove(slot_idx);
-            return;
-        };
-        if slot_idx >= self.index.len() {
-            self.index.resize(slot_idx + 1, u32::MAX);
-        }
-        let idx = self.index[slot_idx];
-        if idx == u32::MAX {
-            self.index[slot_idx] = self.dense.len() as u32;
-            self.dense.push((slot, range));
-        } else {
-            self.dense[idx as usize].1 = range;
+        let idx = slot as usize;
+        let bucket = &mut self.parts[idx % (HEAP_ROUND as usize)];
+        let pos = self.index.get(idx).copied().unwrap_or(EMPTY_RANGE_POS);
+        match range {
+            Some(value) => {
+                if pos != EMPTY_RANGE_POS {
+                    bucket[pos as usize].1 = value;
+                } else {
+                    if idx >= self.index.len() {
+                        self.index.resize(idx + 1, EMPTY_RANGE_POS);
+                    }
+                    self.index[idx] = bucket.len() as u32;
+                    bucket.push((slot, value));
+                }
+            }
+            None => {
+                if pos != EMPTY_RANGE_POS {
+                    let pos = pos as usize;
+                    self.index[idx] = EMPTY_RANGE_POS;
+                    bucket.swap_remove(pos);
+                    if let Some(&(moved_slot, _)) = bucket.get(pos) {
+                        self.index[moved_slot as usize] = pos as u32;
+                    }
+                }
+            }
         }
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
-        let mut slot = part as usize;
-        let step = parts as usize;
-        while slot < self.index.len() {
-            self.remove(slot);
-            slot += step;
+        if parts == HEAP_ROUND as u32 {
+            let bucket = &mut self.parts[part as usize];
+            for &(slot, _) in bucket.iter() {
+                self.index[slot as usize] = EMPTY_RANGE_POS;
+            }
+            bucket.clear();
+            return;
+        }
+        for bucket in &mut self.parts {
+            let mut i = 0;
+            while i < bucket.len() {
+                if bucket[i].0 % parts == part {
+                    let slot = bucket[i].0;
+                    self.index[slot as usize] = EMPTY_RANGE_POS;
+                    bucket.swap_remove(i);
+                    if let Some(&(moved_slot, _)) = bucket.get(i) {
+                        self.index[moved_slot as usize] = i as u32;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
         }
     }
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.dense.iter().map(|(_, r)| r)
+        self.parts.iter().flat_map(|bucket| bucket.iter().map(|(_, range)| range))
     }
 
     #[cfg(test)]
     fn is_none(&self, slot: u32) -> bool {
-        self.index.get(slot as usize).is_none_or(|&idx| idx == u32::MAX)
+        self.index.get(slot as usize).is_none_or(|&idx| idx == EMPTY_RANGE_POS)
     }
 
     /// The slots whose kept copy `f` picks.
     fn slots_where(&self, f: impl Fn(&T) -> bool) -> Vec<u32> {
-        let mut slots: Vec<u32> = self.dense.iter().filter(|(_, (copy, ..))| f(copy)).map(|&(slot, _)| slot).collect();
-        // (`dense` is in no order once a slot was removed.)
+        let mut slots: Vec<u32> = self
+            .parts
+            .iter()
+            .flat_map(|bucket| bucket.iter())
+            .filter(|(_, (copy, ..))| f(copy))
+            .map(|&(slot, _)| slot)
+            .collect();
+        // (`parts` buckets are in no slot order.)
         slots.sort_unstable();
         slots
     }

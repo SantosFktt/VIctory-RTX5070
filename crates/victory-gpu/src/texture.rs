@@ -1141,6 +1141,20 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
+/// Snapshots the set of host-written texture pointers under a single read lock
+/// so periodic sweeps avoid re-acquiring `HOST_WRITTEN` per resource.
+/// Ported from `Androtim/MiniVI#278`.
+#[cfg(windows)]
+pub(crate) fn host_written_snapshot()
+-> std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>> {
+    HOST_WRITTEN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|set| set.iter().copied().collect())
+        .unwrap_or_default()
+}
+
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());

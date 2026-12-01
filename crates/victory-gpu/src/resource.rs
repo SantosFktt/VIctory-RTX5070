@@ -3487,6 +3487,7 @@ pub(crate) fn let_go_idle() {
     let out_of_time = |looked: usize| out_of_time_after(looked, SWEEP_LOOK_MS, streamed_began);
     let mut lap = LetGoLaps::new(fn_began);
     lap.lap(0);
+    let written = crate::texture::host_written_snapshot();
     let all = textures();
     lap.lap(1);
     // First, whatever the card's use: copies of placed textures the title
@@ -3515,7 +3516,7 @@ pub(crate) fn let_go_idle() {
                 fills(&r.desc),
                 used,
                 used != 0 && crate::host::long_ago(used, STREAMED_OUT_IDLE_MS, IDLE_FRAMES),
-                crate::texture::host_wrote(at),
+                written.contains(&at),
             ) || crate::texture::committed(r.data().cast_const(), 1)
             {
                 continue;
@@ -3661,7 +3662,7 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || written.contains(&at) {
             continue;
         }
         if unmapped_only {
@@ -4378,10 +4379,11 @@ fn slot_evict_pass(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8
         slot_look_aside(job);
         return (0, 0);
     }
+    let written = crate::texture::host_written_snapshot();
     let all = textures();
     let mut look = SlotLook::default();
     for &at in all.iter() {
-        slot_look(at, &job, &mut look);
+        slot_look(at, &job, &written, &mut look);
     }
     drop(all);
     let victims = slot_choose(look, &job);
@@ -4415,7 +4417,7 @@ struct SlotJob {
 #[derive(Default)]
 struct SlotLook {
     copies: Vec<(usize, u64, u64)>,
-    raws: std::collections::HashMap<usize, usize>,
+    raws: crate::host::ByCopy<usize>,
 }
 
 /// A texture [`slot_choose`] picked: its address, its host texture (raw
@@ -4429,11 +4431,16 @@ struct SlotVictim {
 
 /// [`slot_evict`]'s look at title texture `at`; the caller holds the table.
 #[cfg(windows)]
-fn slot_look(at: usize, job: &SlotJob, look: &mut SlotLook) {
+fn slot_look(
+    at: usize,
+    job: &SlotJob,
+    written: &std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    look: &mut SlotLook,
+) {
     use std::sync::atomic::Ordering::Relaxed;
     // SAFETY: as in `let_go_idle` (the caller holds the table).
     let r = unsafe { &*(at as *const Resource) };
-    if !fills(&r.desc) || crate::texture::host_wrote(at) {
+    if !fills(&r.desc) || written.contains(&at) {
         return;
     }
     let back = r.host.slot_returned.load(Relaxed);
@@ -4475,7 +4482,7 @@ fn slot_choose(look: SlotLook, job: &SlotJob) -> Vec<SlotVictim> {
         crate::sampled::COLD[2].store(bytes, Relaxed);
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
-    let raw_of: std::collections::HashMap<usize, usize> = raws.iter().map(|(&raw, &at)| (at, raw)).collect();
+    let raw_of: crate::host::ByCopy<usize> = raws.iter().map(|(&raw, &at)| (at, raw)).collect();
     oldest_covering(copies, job.need)
         .into_iter()
         .filter_map(|at| Some(SlotVictim { at, raw: *raw_of.get(&at)?, slots: slots.remove(&at)? }))
@@ -4553,12 +4560,13 @@ fn slot_look_aside(job: SlotJob) {
         let _done = Done;
         let began = std::time::Instant::now();
         let mut look = SlotLook::default();
+        let written = crate::texture::host_written_snapshot();
         let mut from = 0usize;
         loop {
             let all = textures();
             let (part, next) = table_part(&all, from, SLOT_LOOK_PART);
             for &at in &part {
-                slot_look(at, &job, &mut look);
+                slot_look(at, &job, &written, &mut look);
             }
             drop(all);
             match next {
@@ -6722,7 +6730,9 @@ mod tests {
                     texture.texture.as_raw() as usize
                 };
                 let before = crate::descriptor::record_at(handle).unwrap();
-                let found = host.slots_showing(&std::collections::HashSet::from([raw]), 0, 0);
+                let mut raw_map = crate::host::ByCopy::default();
+                raw_map.insert(raw, original as usize);
+                let found = host.slots_showing(&raw_map, 0, 0);
                 assert_eq!(found.len(), 1);
                 let (index, _, key, _, _, _) = found[0];
                 let slot = crate::descriptor::EvictionSlot { heap, heap_id: host.id(), index, indexed: false, key };

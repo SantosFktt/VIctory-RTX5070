@@ -217,6 +217,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Lock-free mirror of each `kept` slot's COM pointer (`0` when empty),
+    /// updated under `kept[i]`'s mutex for lock-free scans in `slots_showing`.
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -3446,6 +3449,7 @@ impl HostHeap {
             away: Mutex::default(),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
@@ -4623,35 +4627,57 @@ impl HostHeap {
     /// ([`seen_since`]): a texture a draw reads through a table every frame
     /// never asks for its host copy again, so its last use says nothing of
     /// that.
+    /// Scans `kept_raw` lock-free to avoid per-slot mutex acquisition in `slot_evict`
+    /// (ported from `Androtim/MiniVI#278`).
+    #[allow(clippy::too_many_arguments)]
+    fn slots_showing_from_raws(
+        kept_raw: &[std::sync::atomic::AtomicUsize],
+        count: u32,
+        sampler: bool,
+        raws: &crate::host::ByCopy<usize>,
+        frame: u64,
+        cutoff: u64,
+        tabled_ok: bool,
+        made_get: impl Fn(u32) -> u64,
+        tabled_stamp: impl Fn(u32) -> u32,
+    ) -> Vec<(u32, usize, u64, bool, bool, bool)> {
+        if raws.is_empty() {
+            return Vec::new();
+        }
+        kept_raw
+            .iter()
+            .enumerate()
+            .filter_map(|(i, hint)| {
+                let raw = hint.load(std::sync::atomic::Ordering::Acquire);
+                if raw == 0 || !raws.contains_key(&raw) {
+                    return None;
+                }
+                let i = i as u32;
+                let stamp = tabled_stamp(i);
+                let title = i < count && !sampler;
+                let ok = title && tabled_ok && stamp != 0;
+                Some((i, raw, made_get(i), ok, seen_since(stamp, cutoff, frame), title && !ok))
+            })
+            .collect()
+    }
+
     pub(crate) fn slots_showing(
         &self,
-        raws: &std::collections::HashSet<usize>,
+        raws: &crate::host::ByCopy<usize>,
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, u64, bool, bool, bool)> {
-        self.kept
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                let i = i as u32;
-                let (raw, key) = {
-                    let r = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    let raw = windows::core::Interface::as_raw(r.as_ref()?) as usize;
-                    if !raws.contains(&raw) {
-                        return None;
-                    }
-                    // A concurrent write may still be in progress. The
-                    // commit checks both fields under the Made lock. A
-                    // dynamic slot (past `count`) has no `Made` key: it is
-                    // still reported (with key 0), so that the texture it
-                    // shows stays blocked as before.
-                    (raw, self.made.get(i).unwrap_or(0))
-                };
-                let title = i < self.count && !self.sampler;
-                let ok = title && tabled_out() && self.tabled_stamp(i) != 0;
-                Some((i, raw, key, ok, seen_since(self.tabled_stamp(i), cutoff, frame), title && !ok))
-            })
-            .collect()
+        Self::slots_showing_from_raws(
+            &self.kept_raw,
+            self.count,
+            self.sampler,
+            raws,
+            frame,
+            cutoff,
+            tabled_out(),
+            |i| self.made.get(i).unwrap_or(0),
+            |i| self.tabled_stamp(i),
+        )
     }
 
     /// [`HostHeap::slots_showing`] again for one slot found there, when the
@@ -5384,6 +5410,9 @@ impl HostHeap {
                 && let Some(kept) = self.kept.get((self.count + slot) as usize)
                 && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
+                if let Some(raw) = self.kept_raw.get((self.count + slot) as usize) {
+                    raw.store(0, std::sync::atomic::Ordering::Release);
+                }
                 retired.push(resource);
             }
         }
@@ -5573,10 +5602,14 @@ impl HostHeap {
         };
         let old = {
             use windows::core::Interface;
+            let raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
+            }
+            if let Some(hint) = self.kept_raw.get(index as usize) {
+                hint.store(raw, std::sync::atomic::Ordering::Release);
             }
             std::mem::replace(&mut *slot, resource)
         };
@@ -5595,10 +5628,14 @@ impl HostHeap {
         };
         let old = {
             use windows::core::Interface;
+            let raw = resource.map_or(0, |r| r.as_raw() as usize);
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to clone or retire.
             if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
                 return;
+            }
+            if let Some(hint) = self.kept_raw.get(index as usize) {
+                hint.store(raw, std::sync::atomic::Ordering::Release);
             }
             std::mem::replace(&mut *slot, resource.cloned())
         };
@@ -11767,7 +11804,9 @@ mod zero_alloc_tests {
         let (buf, _) = h.upload_buffer(256).expect("upload buffer");
         let raw = buf.as_raw() as usize;
         heap.keep_ref(s0, Some(&buf));
-        let found = heap.slots_showing(&std::collections::HashSet::from([raw]), 0, 0);
+        let mut raws = crate::host::ByCopy::default();
+        raws.insert(raw, 1);
+        let found = heap.slots_showing(&raws, 0, 0);
         assert_eq!(found.len(), 1, "the dynamic slot is reported");
         let (index, shown, key, ok, _, indexed) = found[0];
         assert_eq!((index, shown, key), (s0, raw, 0));
@@ -12118,6 +12157,86 @@ mod audit_regressions {
             !order.iter().any(|&(i, _)| i == 0),
             "shared bulk mirror left slot 0 queued: {order:?}"
         );
+    }
+
+    #[test]
+    fn slots_showing_from_raws_filters_zero_and_classifies_slots() {
+        use std::sync::atomic::AtomicUsize;
+
+        let kept_raw = [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0x1000),
+            AtomicUsize::new(0x2000),
+            AtomicUsize::new(0x1000),
+        ];
+        let mut raws = crate::host::ByCopy::default();
+        assert!(HostHeap::slots_showing_from_raws(&kept_raw, 3, false, &raws, 100, 90, true, u64::from, |_| 95).is_empty());
+
+        raws.insert(0x1000, 1);
+        // Slot 1: title slot (`< 3`), `stamp = 95` (> cutoff 90 -> seen=true, ok=true).
+        // Slot 3: dynamic slot (`>= 3`), -> `ok=false, indexed=false`, stamp=80 (< cutoff 90 -> seen=false).
+        let got = HostHeap::slots_showing_from_raws(
+            &kept_raw,
+            3,
+            false,
+            &raws,
+            100,
+            90,
+            true,
+            |i| u64::from(i) + 10,
+            |i| if i == 1 { 95 } else { 80 },
+        );
+        assert_eq!(
+            got,
+            vec![(1, 0x1000, 11, true, true, false), (3, 0x1000, 13, false, false, false)]
+        );
+
+        let sampler_got = HostHeap::slots_showing_from_raws(&kept_raw, 3, true, &raws, 100, 90, true, |_| 7, |_| 95);
+        assert_eq!(
+            sampler_got,
+            vec![(1, 0x1000, 7, false, true, false), (3, 0x1000, 7, false, true, false)]
+        );
+    }
+
+    #[test]
+    fn slots_showing_reflects_keep_ref_updates() {
+        use windows::core::Interface;
+        let Some(h) = crate::host::host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(true, 4) else {
+            return;
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: plain test buffer on live device.
+        unsafe {
+            h.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res)
+        }
+        .expect("test buffer");
+        let res = res.unwrap();
+        let raw = res.as_raw() as usize;
+        let mut raws = crate::host::ByCopy::default();
+        raws.insert(raw, 42);
+
+        assert!(heap.slots_showing(&raws, 10, 5).is_empty());
+        heap.keep_ref(2, Some(&res));
+        assert_eq!(heap.slots_showing(&raws, 10, 5), vec![(2, raw, 0, false, false, false)]);
+        heap.keep_ref(2, None);
+        assert!(heap.slots_showing(&raws, 10, 5).is_empty());
     }
 }
 

@@ -114,9 +114,38 @@ fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: b
     }
 }
 
+fn dynamic_spares() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DYNAMIC_SPARES").is_none_or(|v| v != "0"))
+}
+
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    spares_with(memory, keep, dynamic_spares())
+}
+
+/// Scales spare empty pool blocks dynamically with live DXGI headroom when
+/// `dynamic` is true (ported from `Androtim/MiniVI#281`, `VICTORY_DYNAMIC_SPARES`),
+/// while respecting `VICTORY_SPARE_BLOCKS`.
+fn spares_with(memory: Option<[u64; 4]>, keep: bool, dynamic: bool) -> usize {
+    const MIN_HEADROOM: u64 = 512 << 20;
+    let kept = spare_kept();
+    if !dynamic {
+        return match memory {
+            Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => kept,
+            _ => SPARE,
+        };
+    }
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(),
+        Some([budget, used, ..]) => {
+            let headroom = budget.saturating_sub(used);
+            if u128::from(used) * 100 >= u128::from(budget) * 90 || headroom < MIN_HEADROOM {
+                0
+            } else if keep && u128::from(used) * 100 < u128::from(budget) * 85 {
+                ((headroom / 4) / BLOCK).clamp(SPARE as u64, kept as u64) as usize
+            } else {
+                SPARE
+            }
+        }
         _ => SPARE,
     }
 }
@@ -1808,10 +1837,19 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
+        const GIB: u64 = 1 << 30;
+        assert_eq!(spares_with(Some([100, 84, 0, 0]), true, false), SPARE_KEPT);
+        assert_eq!(spares_with(Some([100, 85, 0, 0]), true, false), SPARE);
+        assert_eq!(spares_with(Some([100, 10, 0, 0]), false, false), SPARE);
+        assert_eq!(spares_with(None, true, false), SPARE);
+        assert_eq!(spares_with(Some([8 * GIB, (8 * GIB) - (256 << 20), 0, 0]), true, true), 0);
+        assert_eq!(spares_with(Some([8 * GIB, (8 * GIB) * 80 / 100, 0, 0]), true, true), 6);
+        assert_eq!(spares_with(Some([16 * GIB, 8 * GIB, 0, 0]), true, true), 32);
+        assert_eq!(spares_with(Some([32 * GIB, 8 * GIB, 0, 0]), true, true), SPARE_KEPT);
+        assert_eq!(spares_with(Some([16 * GIB, (16 * GIB * 85).div_ceil(100), 0, 0]), true, true), SPARE);
+        assert_eq!(spares_with(Some([16 * GIB, (16 * GIB * 90).div_ceil(100), 0, 0]), true, true), 0);
+        assert_eq!(spares_with(Some([16 * GIB, 2 * GIB, 0, 0]), false, true), SPARE);
+        assert_eq!(spares_with(None, true, true), SPARE);
     }
 
     #[test]
@@ -1829,7 +1867,7 @@ mod tests {
             let budget = gib << 30;
             for (percent, legacy) in [(84, SPARE_KEPT), (85, SPARE), (86, SPARE)] {
                 let memory = Some([budget, (budget * percent).div_ceil(100), 0, 0]);
-                let limit = spares(memory, true);
+                let limit = spares_with(memory, true, false);
                 for (ripe_ahead, expected) in [
                     (None, legacy),
                     (Some(0), legacy.min(without_ripe)),
@@ -1856,7 +1894,7 @@ mod tests {
     #[test]
     fn texture_scaling_does_not_trim_more_staging_or_buffer_blocks() {
         let memory = Some([8 << 30, 1 << 30, 0, 0]);
-        let limit = spares(memory, true);
+        let limit = spares_with(memory, true, false);
         let scaled = texture_spares(memory, limit, Some(0)); // Lowest cap with room.
         for (most, expected) in [(SPARE_KEPT, scaled), (STAGING_KEPT, STAGING_KEPT), (BUFFERS_KEPT, BUFFERS_KEPT)] {
             let mut pool = Pool::new(most);
