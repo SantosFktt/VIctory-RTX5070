@@ -14,6 +14,8 @@
 //! blips (at most 200 times) are saved there, 640 wide; with
 //! `VICTORY_POP_ALL=1` every frame's is.
 
+#[cfg(windows)]
+use crate::copycheck::CheckedCopies as _;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -178,7 +180,7 @@ pub(crate) fn take(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, text
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
     };
     // SAFETY: an open list, live resources.
-    unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    unsafe { list.checked_texture_region(&to, 0, 0, 0, &from, None) };
     Some(taken)
 }
 

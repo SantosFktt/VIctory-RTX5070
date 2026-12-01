@@ -15,6 +15,8 @@
 //! (directly indexed views are not known per draw); plane 0 is uploaded
 //! (every mip and array slice), depth and stencil planes are not.
 
+#[cfg(windows)]
+use crate::copycheck::CheckedCopies as _;
 pub(crate) mod ahead;
 
 use std::collections::HashMap;
@@ -500,7 +502,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             // host copies into each other ([`direct`]), part for part alike.
             unsafe {
                 list.list
-                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
+                    .checked_texture_region(&part(to, index), 0, 0, 0, &part(from, index), None);
             }
         }
         if let Some(before) = before
@@ -529,12 +531,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         crate::barstat::rb(&list.list, &[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+                .checked_texture_region(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
         crate::barstat::rb(&list.list, &[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+                .checked_texture_region(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
         crate::barstat::rb(&list.list, &[crate::host::transition(buffer, read, common)]);
     }
@@ -925,14 +927,14 @@ pub(crate) fn seed_pending(list: &HostList, view: This) -> bool {
         for &(sf, _, a, _) in &parts {
             let into = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: a });
             let out = location(from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sf });
-            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            list.list.checked_texture_region(&into, 0, 0, 0, &out, None);
         }
         let barrier = crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list.list.ResourceBarrier(&[barrier]);
         for &(_, st, _, b) in &parts {
             let into = location(to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: st });
             let out = location(&buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: b });
-            list.list.CopyTextureRegion(&into, 0, 0, 0, &out, None);
+            list.list.checked_texture_region(&into, 0, 0, 0, &out, None);
         }
     }
     true
@@ -1462,7 +1464,7 @@ impl PreludeUpload {
                 },
             };
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { list.checked_texture_region(&to, 0, 0, 0, &from, None) };
         }
     }
 }
@@ -1545,7 +1547,7 @@ fn record_upload(
             },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.list.checked_texture_region(&to, 0, 0, 0, &from, None) };
     }
     if guarded {
         // SAFETY: an open list; no predicate from here on (the title's lists
@@ -1796,7 +1798,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.list.checked_texture_region(&to, 0, 0, 0, &from, None) };
     }
 }
 
@@ -1928,7 +1930,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { list.list.checked_texture_region(&to, 0, 0, 0, &from, None) };
         }
     }
     // A new level without its zeros gets no tiles from this list: the

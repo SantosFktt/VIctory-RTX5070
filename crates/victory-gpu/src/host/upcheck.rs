@@ -604,7 +604,7 @@ fn look(host: &Host) -> Option<u64> {
     run(host, |list| {
         for (i, d) in shown.iter().enumerate() {
             // SAFETY: an open list; live buffers, the ranges in them.
-            unsafe { list.CopyBufferRegion(&held, (i * PIECE) as u64, &d.shadow.buffer, d.at as u64, d.len as u64) };
+            unsafe { list.checked_buffer_region(&held, (i * PIECE) as u64, &d.shadow.buffer, d.at as u64, d.len as u64) };
         }
     })?;
     let mut by: BTreeMap<(u64, u64), (u64, usize, Vec<String>)> = BTreeMap::new();

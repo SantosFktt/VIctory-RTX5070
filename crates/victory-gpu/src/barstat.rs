@@ -92,6 +92,17 @@ pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESO
             }
         }
     }
+    // Barriers the runtime would refuse are left out (`crate::copycheck`).
+    // SAFETY: the caller's.
+    if let Some(kept) = unsafe { crate::copycheck::barriers_kept(barriers) } {
+        if !kept.is_empty() {
+            // SAFETY: the caller's barriers, less the refused ones.
+            unsafe { list.ResourceBarrier(&kept) };
+        }
+        // (The copies' resource pointers sit in `ManuallyDrop`s: dropping
+        // them releases nothing.)
+        return;
+    }
     // SAFETY: the caller's.
     unsafe { list.ResourceBarrier(barriers) };
 }

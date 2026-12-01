@@ -33,6 +33,8 @@ pub mod screenshot;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(windows)]
+mod copycheck;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]

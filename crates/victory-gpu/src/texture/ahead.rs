@@ -12,6 +12,8 @@
 //! (a copy queue's copies leave it there), from which the card's shaders read
 //! it as any texture.
 
+#[cfg(windows)]
+use crate::copycheck::CheckedCopies as _;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -310,7 +312,7 @@ impl Job {
                 },
             };
             // SAFETY: the caller's.
-            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { list.checked_texture_region(&to, 0, 0, 0, &from, None) };
         }
     }
 }

@@ -5,6 +5,8 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
+#[cfg(windows)]
+use crate::copycheck::CheckedCopies as _;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -509,7 +511,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                 };
-                list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+                list.checked_texture_region(&to, 0, 0, 0, &source, None);
                 list.Close().ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 crate::host::before_send(&queue);

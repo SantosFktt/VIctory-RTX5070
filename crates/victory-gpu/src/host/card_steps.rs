@@ -1095,11 +1095,11 @@ fn record(
             crate::barstat::rb(list, &[transition(between, constants, dest)]);
         }
         for &(buffer, offset, at, len) in reads {
-            list.CopyBufferRegion(between, at, buffer, offset, len);
+            list.checked_buffer_region(between, at, buffer, offset, len);
         }
         crate::barstat::rb(list, &barriers);
         for &(buffer, offset, at, len) in writes {
-            list.CopyBufferRegion(buffer, offset, between, at, len);
+            list.checked_buffer_region(buffer, offset, between, at, len);
         }
         if !done.is_empty() {
             crate::barstat::rb(list, &done);
@@ -1767,7 +1767,7 @@ impl Host {
             // (The buffer between is readable as constants and as a copy
             // source after the last level.)
             // SAFETY: an open list; both buffers live and `BETWEEN` long.
-            unsafe { own.list.list.CopyBufferRegion(back, 0, &own.between, 0, end) };
+            unsafe { own.list.list.checked_buffer_region(back, 0, &own.between, 0, end) };
             let mut seen: HashMap<(usize, usize), ()> = HashMap::default();
             for op in ops.iter().filter(|op| !matches!(op.to, To::Copy(..))) {
                 if seen.insert((op.from.1, op.len), ()).is_none() {

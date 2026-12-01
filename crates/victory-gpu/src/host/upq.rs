@@ -143,7 +143,7 @@ pub(super) unsafe fn send(
             let bounce = slot.bounce().unwrap();
             slot.allocator.Reset()?;
             slot.list.Reset(&slot.allocator, None)?;
-            slot.list.CopyBufferRegion(bounce, 0, source, 0, total);
+            slot.list.checked_buffer_region(bounce, 0, source, 0, total);
             slot.list.Close()?;
             let list = slot.list.cast()?;
             q.queue.ExecuteCommandLists(&[Some(list)]);

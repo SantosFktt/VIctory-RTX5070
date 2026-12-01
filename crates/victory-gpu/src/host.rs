@@ -5,6 +5,8 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
+#[cfg(windows)]
+use crate::copycheck::CheckedCopies as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -2674,12 +2676,12 @@ fn record_twin_copy(
         crate::barstat::rb(list, &[transition(through, common, dest)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
-            list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+            list.checked_texture_region(&placed(row), 0, 0, 0, &subresource(from, index), None);
         }
         crate::barstat::rb(list, &[transition(through, dest, source)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_to + i as u32;
-            list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+            list.checked_texture_region(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
         crate::barstat::rb(list, &[transition(through, source, common)]);
     }
@@ -7291,7 +7293,7 @@ impl Host {
                         if own.is_none() && !ranges.is_empty() {
                             if let Some(staging) = staging {
                                 for &(a, b) in ranges.iter() {
-                                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                    list.checked_buffer_region(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                                 }
                             } else {
                                 let upload = self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges);
@@ -7682,7 +7684,7 @@ impl Host {
             // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
             unsafe {
                 std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
-                list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+                list.checked_buffer_region(destination, a as u64, &upload, offset as u64, (b - a) as u64);
             }
             offset += b - a;
         }
@@ -8013,7 +8015,7 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    list.checked_buffer_region(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -8394,7 +8396,7 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                        list.checked_buffer_region(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
                     before_send(&self.queue);
@@ -11394,7 +11396,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 16);
+            self.list.checked_buffer_region(mapped, offset + 4, card, 4, 16);
             crate::barstat::rb(&self.list, &[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,

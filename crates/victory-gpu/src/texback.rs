@@ -22,6 +22,8 @@
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
 
+#[cfg(windows)]
+use crate::copycheck::CheckedCopies as _;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -482,7 +484,7 @@ fn record_texture(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
         };
         // SAFETY: an open list; the texture is in the copy-source state.
-        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.checked_texture_region(&to, 0, 0, 0, &from, None) };
     }
     Some(Back { buffer, footprints, layout, ticket })
 }

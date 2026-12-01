@@ -9,6 +9,8 @@
 //! (decision 0007); draw state lives in `crate::draw`. Methods not
 //! written yet log once with their caller, so a run lists what to do next.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+#[cfg(windows)]
+use crate::copycheck::CheckedCopies as _;
 
 use std::mem::offset_of;
 
@@ -1676,7 +1678,7 @@ extern "system" fn copy_texture_region(
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
-            list.list.CopyTextureRegion(
+            list.list.checked_texture_region(
                 (&raw const to_location).cast(),
                 x,
                 y,
@@ -1712,7 +1714,7 @@ extern "system" fn copy_texture_region(
             location.footprint.offset = u64::from(level + layer * twin_levels.max(1));
             // SAFETY: as above; the twin is laid out as the destination.
             unsafe {
-                list.list.CopyTextureRegion(
+                list.list.checked_texture_region(
                     (&raw const location).cast(),
                     x,
                     y,
@@ -1790,7 +1792,7 @@ fn read_back(
     // the list keeps until it is reset; the box is the title's.
     unsafe {
         list.list
-            .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+            .checked_texture_region((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())

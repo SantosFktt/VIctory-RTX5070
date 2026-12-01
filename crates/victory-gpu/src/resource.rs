@@ -3085,7 +3085,21 @@ pub(crate) fn let_go_idle() {
     // the card a little under its line it was 7-14 ms over 140,000-177,000
     // textures every second for nothing, the user's session of 2026-12-01.)
     let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX && most > 0 {
+    // Budgeted, the look and its sort go a part at a time as well, and the
+    // eviction goes on where the last one stopped ([`AgeLook`]).
+    let age_parts = budgeted && most != u64::MAX && most > 0 && age_parts_on();
+    let mut age_look = age_parts.then(|| AGE_LOOK.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut age_from = 0;
+    if let Some(look) = age_look.as_mut() {
+        if look.at >= look.sorted.len()
+            && let Some(ready) = look.ready.take()
+        {
+            look.sorted = ready;
+            look.at = 0;
+        }
+        by_age = std::mem::take(&mut look.sorted);
+        age_from = look.at.min(by_age.len());
+    } else if most != u64::MAX && most > 0 {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
@@ -3117,12 +3131,17 @@ pub(crate) fn let_go_idle() {
     let mut looked = 0;
     let mut stopped = false;
     let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+    // By age a part at a time: past the card's budget twice the time.
+    let age_ms = match memory {
+        Some([budget, used, ..]) if used > budget => 2 * SWEEP_CARD_LOOK_MS,
+        _ => SWEEP_CARD_LOOK_MS,
+    };
+    for at in all.range(from..).take(part).copied().chain(by_age[age_from..].iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
-        let ms = if part == PART { SWEEP_LOOK_MS } else { SWEEP_CARD_LOOK_MS };
-        if part != 0 && looked > 0 && out_of_time_after(looked, ms, began) {
+        let ms = if part == PART { SWEEP_LOOK_MS } else if age_parts { age_ms } else { SWEEP_CARD_LOOK_MS };
+        if (part != 0 || age_parts) && looked > 0 && out_of_time_after(looked, ms, began) {
             // From this one on at the next sweep (by age: the oldest, looked up again).
             if resumable {
                 FROM.store(at, Relaxed);
@@ -3133,6 +3152,12 @@ pub(crate) fn let_go_idle() {
         looked += 1;
         if part == PART {
             FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        }
+        // A texture gathered at an earlier sweep may be gone since: only one
+        // the table still holds is looked at (one made at its address since
+        // is looked at as itself).
+        if age_parts && !all.contains(&at) {
+            continue;
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
@@ -3226,6 +3251,19 @@ pub(crate) fn let_go_idle() {
     if resumable && part == usize::MAX && !stopped {
         FROM.store(0, Relaxed);
     }
+    // By age a part at a time: the list goes back with how far it was gone
+    // through (all of it when the room was made), then the next one is
+    // gathered for a while.
+    // (The textures looked at by age, for the sweep's line.)
+    let aged = if age_parts { looked } else { by_age.len() };
+    if let Some(look) = age_look.as_mut() {
+        look.at = age_from + looked;
+        look.sorted = std::mem::take(&mut by_age);
+        if look.ready.is_none() {
+            age_gather(look, &all, idle_ms);
+        }
+    }
+    drop(age_look);
     lap.lap(4);
     // Every 5 s, also reclaim placed render targets / UAVs whose title memory
     // has been unmapped and which have been idle and unreferenced for 30 s.
@@ -3283,12 +3321,12 @@ pub(crate) fn let_go_idle() {
     // card passed its line).
     drop(all);
     lap.lap(5);
-    lap.keep(part, by_age.len());
+    lap.keep(part, aged);
     if most != u64::MAX {
         SWEEP_LIMITED[0].fetch_add(1, Relaxed);
         SWEEP_LIMITED[1].fetch_add(most, Relaxed);
         SWEEP_LIMITED[2].fetch_add(bytes, Relaxed);
-        SWEEP_LIMITED[3].fetch_add(by_age.len() as u64, Relaxed);
+        SWEEP_LIMITED[3].fetch_add(aged as u64, Relaxed);
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -3751,6 +3789,76 @@ const SWEEP_LOOK_MS: u64 = 4;
 /// of them): longer, as room on the card is what it makes.
 #[cfg(windows)]
 const SWEEP_CARD_LOOK_MS: u64 = 8;
+
+/// The look by age a part at a time ([`let_go_idle`], `VICTORY_SWEEP_IDLE=1`;
+/// `VICTORY_AGE_PARTS=0`: whole at every sweep, as before).
+///
+/// Whole, with the card near its line, it was the one-a-second stutter of
+/// the user's session of 2026-12-01 00:16-00:30 (`run-20261201-001614`):
+/// 352 sweeps, 227 of them over 50 ms, at most 156, every one on the
+/// submitting thread: 9 to 12 ms gathering and sorting the 140,000 textures
+/// idle long enough, then 67 to 70 ms going through all of them oldest first,
+/// as nearly all were still held (a list or a slot) and the room asked for was
+/// never made; 30% of the seconds of play had a frame over 100 ms. Now the
+/// gathering goes through a part of the table at each sweep
+/// ([`SWEEP_LOOK_MS`]); the list it ends with is gone through, oldest first,
+/// [`SWEEP_CARD_LOOK_MS`] at a time (twice that past the card's budget) from
+/// where the last sweep stopped, so what was found held is not looked at
+/// again until the next list.
+#[cfg(windows)]
+#[derive(Default)]
+struct AgeLook {
+    /// Being gathered: textures idle long enough, and where the pass over the
+    /// table goes on.
+    gathering: Vec<(u64, usize)>,
+    gather_from: usize,
+    /// Gathered whole and sorted, waiting for the one gone through to end.
+    ready: Option<Vec<(u64, usize)>>,
+    /// Gone through, oldest first, up to `at`.
+    sorted: Vec<(u64, usize)>,
+    at: usize,
+}
+
+#[cfg(windows)]
+static AGE_LOOK: std::sync::Mutex<AgeLook> = std::sync::Mutex::new(AgeLook {
+    gathering: Vec::new(),
+    gather_from: 0,
+    ready: None,
+    sorted: Vec::new(),
+    at: 0,
+});
+
+/// Whether the look by age goes a part at a time (`VICTORY_AGE_PARTS=0`: not).
+#[cfg(windows)]
+fn age_parts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AGE_PARTS").is_none_or(|v| v != "0"))
+}
+
+/// A part of the gathering of [`AgeLook`]: the table from where the last part
+/// stopped, for [`SWEEP_LOOK_MS`]; at its end the list is sorted and ready.
+#[cfg(windows)]
+fn age_gather(look: &mut AgeLook, all: &std::collections::BTreeSet<usize>, idle_ms: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_FRAMES: u64 = 4;
+    let began = std::time::Instant::now();
+    for (looked, &at) in all.range(look.gather_from..).enumerate() {
+        if looked > 0 && looked.is_multiple_of(256) && began.elapsed() >= std::time::Duration::from_millis(SWEEP_LOOK_MS) {
+            look.gather_from = at;
+            return;
+        }
+        // SAFETY: in the table, whose lock the caller holds (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            look.gathering.push((used & 0xffff_ffff, at));
+        }
+    }
+    let mut ready = std::mem::take(&mut look.gathering);
+    ready.sort_unstable();
+    look.ready = Some(ready);
+    look.gather_from = 0;
+}
 
 /// [`let_go_idle`]'s last run by part, in microseconds (for the sweep's line,
 /// `crate::host`): before the table, waiting for the table, the streamed-out

@@ -101,11 +101,14 @@ $moreMap = [ordered]@{
     VICTORY_CARD_STEPS_FAST        = '1'
     VICTORY_ROOT_SAME              = '1'
     VICTORY_TABLE_SAME             = '1'
-    # GPU barrier + indirect batching tuning (2026-12-01): cuts global UAV barriers ~23% (815 -> 626/frame)
-    # and shaves ~1.8-4.0 ms off GPU time in medium/heavy scenes with clean visuals.
+    # GPU barrier + indirect batching tuning (2026-12-01): cuts global UAV barriers ~23% (849 -> 656/frame)
+    # and shaves ~1.8-4.0 ms off GPU time in medium/heavy scenes with clean visuals. A/B on the opening
+    # (dark bar cutscene, runs 005850 off / 010135 on): 36.1 -> 37.9 fps, card 21.9 -> 19.7 ms, the
+    # dark shots alike. Only ~65 of the ~193 waits/frame they drop are proven redundant: if a dark or
+    # GI-heavy place flickers or shows blotches, try -Env 'VICTORY_QUIET_WAITS=0;VICTORY_GROUP_WAITS=all;VICTORY_INDIRECT_BATCH=1'.
+    # (NARROW_BARRIERS=legacy narrowed nothing in a whole session, every line 0: left out.)
     VICTORY_QUIET_WAITS            = '1'
     VICTORY_GROUP_WAITS            = 'ended'
-    VICTORY_NARROW_BARRIERS        = 'legacy'
     VICTORY_INDIRECT_BATCH         = '3'
 }
 if ($NoMenu) {
