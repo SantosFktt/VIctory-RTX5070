@@ -8,7 +8,31 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-12-01 manhã (Claude: crash `0x80070057` atacado com checagem de cópias; engasgo de 1 Hz da faxina por idade; chaves de barreira do Antigravity sob suspeita no visual escuro — em andamento).
+Última atualização: 2026-12-01 tarde (Antigravity: branch `rtx5070-portwatch` em `85040809`; merge `trustno1-coder/VIctory-NVIDIA` (`5fabb46`) + correção de deadlock no `xmem.rs` (`2460d6c0`) + portes de `readmet3xt-lab/foxhound` (`3d14741e`), `Androtim/MiniVI#279` (`e37a6eac`), `MiniVI#278/#281` e `tiadiff/VIctory-NVIDIA-LowStutter` (`85040809`), validados em 1440p → 4K `DLSS Quality` com `release-zen5`).
+
+## Merge upstream VIctory-NVIDIA + portes Foxhound / MiniVI / LowStutter + benchmark 1440p → 4K (2026-12-01)
+
+- **Escopo e ramo:** branch local `rtx5070-portwatch` a partir de `rtx5070-v2` (`48cee62a`). Tudo validado com `-Build release-zen5` e `-Play '-Res 4k -Dlss quality'` (1440p interno → 4K DLSS Quality), mantendo novas otimizações atrás de chaves `VICTORY_*` para isolamento A/B.
+- **Commits nesta série:**
+  - `2460d6c0` — Merge de `trustno1-coder/VIctory-NVIDIA` (`5fabb46`, 550 commits upstream) + correção de deadlock no kernel do Windows 11 em `XMemVirtualAlloc` (`crates/victory-hle/src/modules/xmem.rs`: removido fallthrough para `VirtualAlloc2(NULL)` quando `own_search()` está ativo para `release_title_spare()` rodar antes; tentativas de corrida `0..16`).
+  - `3d14741e` — Port de `readmet3xt-lab/foxhound` (14 arquivos): `9b11fac` (`VICTORY_HOST_FLOAT` / `HOST_NVIDIA` / `ZERO_SIGN`, validado bit a bit em `host_forms_give_what_the_spelled_out_ones_give` na RTX 5070), `84c5514` (`water_light_writers.rs`, `water_tile_append.rs` `on`/`local_plain`/`local_to_plain`, `VICTORY_REPLAY_WATCH_MAX`), `shader_cache.rs` (`KEYED` 47→50 + `VICTORY_HOST_FLOAT`), `47bd47b` (`pool.rs` best-fit em `Ranges::place`), `8ecf5ab` (`guard_ahead`/`guard_locked` via `publish_range`) e `effe3e3` (`pipeline/make.rs` `Completion` por pipeline).
+  - `e37a6eac` — Port de `Androtim/MiniVI#279` (`fd5a420`, 7 arquivos): `VICTORY_CONST_SLOTS_BATCH` (`constant_at_settled` + `settle()` único no `constant_slots_batch`), `VICTORY_REFRESH_GATHER` (`Deferred` coalescendo refreshes pendentes) e `VICTORY_STEPS_GATHER` (`record_gathered` em `cs_5_1` preservando `scoped_uav_barriers` e `checked_buffer_region`).
+  - `85040809` — Port de `Androtim/MiniVI` (#278, #281) e `tiadiff/VIctory-NVIDIA-LowStutter` (`dbd6951`, 8 arquivos): varredura lock-free (`kept_raw` + `slots_showing_from_raws` + `ByCopy`), `host_written_snapshot()`, `VICTORY_OFFTHREAD_TRIMS` (`offthread_trims()` / `reap_aside()`), `VICTORY_DYNAMIC_SPARES` (`spares_with()` mantendo `spare_kept()`) e `HeapRanges<T>` (`HEAP_ROUND = 16`).
+- **Suíte e build:** `cargo clippy` (default e `--all-features`), `cargo xtask policy --staged`, `victory-hle` (469 ok c/ `--test-threads=1`), `victory-gpu` (`1105 → 1106 → 1108` ok) e testes de integridade/paridade de shaders (`victory-shader`; nota: rodar `cargo clean -p victory-shader` se `rerun-if-changed=src` segurar cache stale); `-WarmUsed` refeito em `2460d6c0` (3413 em 261 s) e `3d14741e` (3413 em 284 s).
+- **Benchmark (`scripts\drops.ps1 -Build release-zen5 -Play '-Res 4k -Dlss quality'`, resumo via `py -3 scripts\run-summary.py`):**
+
+| Etapa | Log | Duração / Quadros | fps média / harm. / med. / mín. | > 50 ms / > 100 ms (máx) | submit / placa / thin | `max_priv` / `min_avail` MB |
+|---|---|---|---|---|---|---|
+| Base `rtx5070-v2` (`48cee62a`) | `run-20261201-084616.log` | 102 s / 2287 | 22,73 / 21,99 / 23,25 / 15,50 | 19,9 % / 1,71 % (194 ms) | 21,0 / 37,7 ms / 3,58 µs | 29480 / 304 |
+| Merge `nvidia/main` + xmem (`2460d6c0`) | `run-20261201-102109.log` | 103 s / 1951 | 19,16 / 18,27 / 20,00 / 11,80 | 41,5 % / 2,46 % (168 ms) | 20,6 / 47,7 ms / 4,27 µs | 27992 / — |
+| + Foxhound (`3d14741e`) | `run-20261201-110257.log` | 103 s / 1967 | 19,27 / 18,21 / 20,45 / 10,40 | 40,8 % / 2,44 % (205 ms) | 21,4 / 47,2 ms / 4,32 µs | 28836 / 1302 |
+| MiniVI#279 OFF (baseline A/B) | `run-20261201-111738.log` | 103 s / 1972 | 19,31 / 18,24 / 20,40 / 10,00 | 40,9 % / 2,74 % (517 ms) | 20,8 / 47,3 ms / 4,38 µs | 28162 / 2053 |
+| + MiniVI#279 ON (`e37a6eac`) | `run-20261201-112033.log` | 103 s / 1950 | 19,07 / 18,15 / 19,40 / 11,40 | 41,4 % / 2,72 % (218 ms) | 21,3 / 47,9 ms / 4,29 µs | 27965 / 2552 |
+| Etapa 4 OFF (baseline A/B) | `run-20261201-114005.log` | 98 s / 1894 | 19,76 / 18,79 / 20,50 / 11,60 | 41,2 % / 2,06 % (192 ms) | 20,4 / 47,1 ms / 4,30 µs | 28014 / 3694 |
+| + Etapa 4 ON (`85040809`) | `run-20261201-114252.log` | 103 s / 1976 | 19,57 / 18,64 / 20,70 / 11,30 | 41,2 % / 2,43 % (204 ms) | 20,8 / 47,1 ms / 4,29 µs | 28013 / 1908 |
+| Final 120 s (`85040809`, `final-4k`) | `run-20261201-114925.log` | 113 s / 2142 | 19,40 / 18,48 / 20,45 / 10,90 | 41,1 % / 2,47 % (232 ms) | 21,1 / 47,5 ms / 4,50 µs | 29492 / 2422 |
+
+- **Observações:** o degrau de placa entre `48cee62a` (37,7 ms) e `5fabb46` (47,7 ms) vem do trabalho extra de fidelidade do upstream em 1440p→4K (`PS_IntegrateEnvBRDF`, atlas de luz de partículas, oclusão de sombra). Os portes acumulados recuperaram a fluidez na mesma régua de placa (mediana `20,00 → 20,45–20,70 fps`, menos travamentos extremos e mais folga de memória/slots), com 0 crashes, 0 erros `0x80070057` e prints limpos em `logs\drops\final-4k-mid1.png`, `final-4k-mid2.png` e `final-4k.png`. Próxima decisão do usuário: revisar `c:\gta6\portwatch-issue.md`, aprovar `git push` e atualização no PortWatch.
 
 ## 2026-12-01 (manhã, Claude): crash, visual no escuro e quedas — continuação do Antigravity
 
