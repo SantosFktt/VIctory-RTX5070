@@ -1920,6 +1920,7 @@ fn create() -> anyhow::Result<Host> {
             let amd = crate::indirect::amd(&device);
             let forced = std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1");
             victory_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            victory_shader::emit::set_host_nvidia(!forced && crate::indirect::vendor(&device) == Some(0x10DE));
         }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
@@ -10529,6 +10530,9 @@ impl Host {
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
+            // The view memory its lists refresh, guarded in one go (`crate::watch::guard_ahead`):
+            // the refreshes then find it published.
+            crate::watch::guard_ahead(&guarded_refreshes(runs));
             split.part(0);
             next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -13404,6 +13408,23 @@ static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// made it again after flights were waited for or settled; and those that
 /// asked for more where it was made before.
 static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The ranges `(start, end)` the steps of `runs` refresh of copies of view memory, which they guard
+/// ([`crate::shadow::Shadow::guarded_copy`]): what [`crate::watch::guard_ahead`] guards in one go.
+/// Ported from `readmet3xt-lab/foxhound` (`8ecf5ab`).
+fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.guarded_copy()
+            {
+                out.push((*at, *at + *len));
+            }
+        }
+    }
+    out
+}
 
 pub(crate) fn submission_timing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

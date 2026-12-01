@@ -45,6 +45,7 @@ pub(crate) struct Pending {
     /// [`Queue::slow`] while [`compute_kept`] is on.
     was_early_compute: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    completion: Completion,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -372,6 +373,7 @@ impl Pending {
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
             made: OnceLock::new(),
+            completion: Completion::default(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             maker: AtomicU64::new(0),
@@ -432,9 +434,7 @@ impl Pending {
                 }
             }
         }
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        self.completion.notify();
     }
 }
 
@@ -545,8 +545,41 @@ pub(crate) fn hashes(p: &Pending) -> String {
     hashes.join("+")
 }
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Only wakes waiters for the pipeline that published a result.
+/// The result itself (a PSO, refusal, or retry deferral) still lives in `Pending`.
+/// Ported from `readmet3xt-lab/foxhound` (`effe3e3`).
+#[derive(Default)]
+struct Completion {
+    lock: Mutex<()>,
+    done: Condvar,
+    #[cfg(test)]
+    notifications: AtomicU64,
+}
+
+impl Completion {
+    /// Called after publication. Serializes with the predicate check
+    /// immediately before a waiter releases this lock and sleeps.
+    fn notify(&self) {
+        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.notifications.fetch_add(1, Ordering::Relaxed);
+        self.done.notify_all();
+    }
+
+    /// Waits while `done()` stays false and `budget` has time left. Returns `true` if timed out.
+    fn wait(&self, started: Instant, budget: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !done() {
+            let rest = budget.saturating_sub(started.elapsed());
+            if rest.is_zero() {
+                return true;
+            }
+            let _span = crate::timeline::span("wait for demanded pipeline");
+            held = self.done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        false
+    }
+}
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -1055,23 +1088,14 @@ fn screen_wait_once() -> bool {
 
 /// Waits for a build or a memory deferral. Returns whether the budget ran out.
 fn wait_for_pipeline(p: &Pending, started: Instant, budget: Duration) -> bool {
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     // A driver-retry worker can release its claim because another key took the
     // shared slot. The cooldown can expire before the waiter runs again;
     // only a future demand can queue another attempt.
-    while p.made.get().is_none()
-        && !p.retry_waits()
-        && !(p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
-    {
-        let rest = budget.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            return true;
-        }
-        let _span = crate::timeline::span("wait for demanded pipeline");
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    false
+    p.completion.wait(started, budget, || {
+        p.made.get().is_some()
+            || p.retry_waits()
+            || (p.driver_oom.load(Ordering::Relaxed) && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
+    })
 }
 
 /// The time a draw may wait, reserving it while the draw waits when the
@@ -1958,6 +1982,54 @@ mod tests {
     }
 
     #[test]
+    fn completing_another_pipeline_does_not_notify_this_waiter() {
+        let wanted = Pending::new(Vec::new(), None);
+        let other = Pending::new(Vec::new(), None);
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (finished, results) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let wanted = &wanted;
+            s.spawn(move || {
+                let mut entered = Some(entered);
+                wanted.completion.wait(Instant::now(), Duration::from_secs(5), || {
+                    if let Some(entered) = entered.take() {
+                        entered.send(()).unwrap();
+                    }
+                    wanted.made.get().is_some()
+                });
+                finished.send(wanted.made.get().is_some()).unwrap();
+            });
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            // The waiter has released the exact lock at least once.
+            drop(wanted.completion.lock.lock().unwrap());
+            other.make();
+            other.make();
+            assert_eq!(other.completion.notifications.load(Ordering::Relaxed), 2);
+            assert_eq!(wanted.completion.notifications.load(Ordering::Relaxed), 0);
+            wanted.make();
+            assert!(results.recv_timeout(Duration::from_secs(2)).unwrap());
+            assert_eq!(wanted.completion.notifications.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn pipeline_completion_observes_preexisting_result_and_keeps_timeout() {
+        let p = Pending::new(Vec::new(), None);
+        let began = Instant::now();
+        let budget = Duration::from_millis(10);
+        assert!(p.completion.wait(began, budget, || p.made.get().is_some()));
+        assert!(p.made.get().is_none() && began.elapsed() >= budget);
+        p.make();
+        let mut calls = 0;
+        assert!(!p.completion.wait(Instant::now(), budget, || {
+            calls += 1;
+            p.made.get().is_some()
+        }));
+        assert_eq!(calls, 1);
+        assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
         assert_eq!(worker_count(None, 1), 2);
         assert_eq!(worker_count(None, 24), 18);
@@ -2007,11 +2079,10 @@ mod tests {
                 result.send(timed_out).unwrap();
             });
             started.recv().unwrap();
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|error| error.into_inner());
+            let held = p.completion.lock.lock().unwrap_or_else(|error| error.into_inner());
             p.retry_at.store(u64::MAX, Ordering::Relaxed);
-            done.notify_all();
-            drop(_held);
+            p.completion.done.notify_all();
+            drop(held);
             assert!(!finished.recv_timeout(Duration::from_secs(2)).expect("waiter left on deferral"));
             assert!(p.made.get().is_none());
         });

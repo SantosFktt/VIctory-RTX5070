@@ -71,7 +71,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 47] = [
+const KEYED: [&str; 50] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -119,6 +119,9 @@ const KEYED: [&str; 47] = [
     "VICTORY_MINMAX_NONZERO",
     "VICTORY_MED3_CLAMP",
     "VICTORY_VMEM_ALIGN4",
+    "VICTORY_WATER_TILE_APPEND",
+    "VICTORY_WATER_LOCAL_PLAIN",
+    "VICTORY_WATER_ALL_WRITE",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -1053,6 +1056,7 @@ mod tests {
             "VICTORY_BVH_NO_HIT",
             "VICTORY_BVH_BUILDER",
             "VICTORY_RDNA_FLOAT",
+            "VICTORY_HOST_FLOAT",
             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
             "VICTORY_PORT_CBV",
             // #2156: keyed only when set, beside the fixed part (`particle_knee`).
