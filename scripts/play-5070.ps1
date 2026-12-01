@@ -124,6 +124,8 @@ $moreMap = [ordered]@{
     VICTORY_LAZY_NARROW            = '1'
     VICTORY_CARD_CPU_FILE          = '1'
     VICTORY_TEXTURE_SOFT_MB        = '3000'
+    # Enable opt-in DOM_LOADS (bit 512 | default 447 = 959; A/B 1440p->4K: med 22.90->23.80, longest 172->155 ms):
+    VICTORY_SHADER_OPT             = '959'
 }
 if ($NoMenu) {
     $moreMap.VICTORY_FULLSCREEN = '1'

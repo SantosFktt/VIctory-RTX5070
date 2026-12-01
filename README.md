@@ -20,7 +20,8 @@ A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer 
 - **`e37a6eac` — Port `Androtim/MiniVI#279` (`fd5a420`):** `VICTORY_CONST_SLOTS_BATCH`, `VICTORY_REFRESH_GATHER`, and `VICTORY_STEPS_GATHER` (`record_gathered` in `cs_5_1`, preserving `scoped_uav_barriers` and `checked_buffer_region`).
 - **`85040809` — Port `Androtim/MiniVI` (#278, #281) & `tiadiff/VIctory-NVIDIA-LowStutter` (`dbd6951`):** Lock-free `kept_raw` / `slots_showing_from_raws` / `ByCopy`, `host_written_snapshot()`, `VICTORY_OFFTHREAD_TRIMS`, `VICTORY_DYNAMIC_SPARES` (`spares_with()`), and `HeapRanges<T>` partitioned into `HEAP_ROUND = 16` buckets.
 - **`f78dd5b0` — Port `lobomfz/VIctory-xmem` (`9f573f8e`) + `VICTORY_AGE_BACKOFF`:** `VICTORY_CLAMP_PREFIX` in `indirect/batch.rs`, `if written` fast-path + `VICTORY_READ_POOL` in `texture.rs`, and `VICTORY_RESIDENT_SWEEP` + `VICTORY_AGE_BACKOFF` (`2->4->8->16 s`) in `resource.rs`.
-- **`scripts/play-5070.ps1` regression fix:** Explicitly sets `VICTORY_SAMPLED_MARKS=0` (overriding `play-nvidia.ps1`'s default `1` when `VICTORY_SLOT_EVICT=0`), sets `VICTORY_CARD_ALL=0`, and restores `VICTORY_ALLOC_CACHE=1`.
+- **`e0fec993` — `scripts/play-5070.ps1` regression fix:** Explicitly sets `VICTORY_SAMPLED_MARKS=0` (overriding `play-nvidia.ps1`'s default `1` when `VICTORY_SLOT_EVICT=0`), sets `VICTORY_CARD_ALL=0`, and restores `VICTORY_ALLOC_CACHE=1`.
+- **Port `lobomfz/VIctory-xmem` PR #81 (`0c918f19`), PR #100 (`d8fd34b4`), and `fd19a206` (`DOM_LOADS`):** `known::ends_compiler` keeps non-crash exits out of `warm-bad.txt`, `write_atomically` skips unchanged cache/list rewrites, and `DOM_LOADS` (bit `512`, `VICTORY_SHADER_OPT=959` enabled in `play-5070.ps1`) reuses dominated pure `rawBufferLoad` SRVs across unbroken-memory blocks.
 
 ## 1440p -> 4K DLSS Quality Benchmarks (`release-zen5`)
 
@@ -39,6 +40,8 @@ Measured with `scripts\drops.ps1 -Build release-zen5 -Play '-Res 4k -Dlss qualit
 | + `VIctory-xmem` + `AGE_BACKOFF` (`f78dd5b0`, `SAMPLED_MARKS=1`) | 2280 / 108 s | 18.17 / 11.11 / 20.60 / 1.30 | 36.6% / 2.54% (2340 ms) | 22.6 / 46.2 ms / 5.45 us | 27763 / 669 |
 | `VICTORY_SAMPLED_MARKS=0` (`nosampled-4k`) | 1988 / 98 s | 20.16 / 12.91 / 21.50 / 1.70 | 29.0% / 1.66% (3206 ms) | 23.0 / 45.0 ms / 5.57 us | 28485 / 558 |
 | **`SAMPLED_MARKS=0` + `CARD_ALL=0` + `ALLOC_CACHE=1`** | **2184 / 103 s** | **21.46 / 20.48 / 22.75 / 12.50** | **29.3% / 1.79% (182 ms)** | **18.8 / 41.8 ms / 4.11 us** | **28160 / 910** |
+| `domloads-off` (`VICTORY_SHADER_OPT=447`) | 2246 / 102 s | 22.14 / 21.21 / 22.90 / 13.80 | 25.6% / 1.69% (172 ms) | 19.1 / 40.8 ms / 4.07 us | 28201 / 1113 |
+| **`domloads-on` (`VICTORY_SHADER_OPT=959`)** | **2270 / 103 s** | **22.45 / 21.64 / 23.80 / 14.70** | **25.0% / 1.67% (155 ms)** | **18.7 / 40.3 ms / 4.15 us** | **29185 / 575** |
 
 - **Why post-sync runs were ~3.5 fps slower before the fix:** `scripts/play-nvidia.ps1` enabled `VICTORY_SAMPLED_MARKS=1` by default (atomic `InterlockedOr` UAV writes on every heap texture sample in translated shaders while `VICTORY_SLOT_EVICT=0` in `play-5070.ps1`), and the sync had set `VICTORY_CARD_ALL=1` and `VICTORY_ALLOC_CACHE=0`. Fixing those three defaults dropped `submit` to `18.8 ms` (faster than pre-sync `21.0 ms`), cut `card` from `48.3 -> 41.8 ms`, reduced `longest` frame spikes to `182 ms` (`<` baseline `194 ms`), and restored median FPS to `22.75` (`0` crashes, `0` `0x80070057`).
 - See [HANDOFF.md](HANDOFF.md) for the complete command-by-command log and earlier 720p -> 1080p measurements.

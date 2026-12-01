@@ -84,14 +84,25 @@ fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
     let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
     text.lines()
         .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let first = words.next()?;
-            let second = words.next();
-            let (key, recorded) = match second {
-                Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first)),
-                _ => (first, second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16))),
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let (first, after_first) = trimmed.split_once(char::is_whitespace).unwrap_or((trimmed, ""));
+            let after_first = after_first.trim_start();
+            let (second, after_second) = after_first.split_once(char::is_whitespace).unwrap_or((after_first, ""));
+            let (key, recorded, why) = if !second.is_empty() && hex(first, 16) && hex(second, 32) {
+                (second, Some(first), after_second.trim_start())
+            } else if let Some(fp) = second.strip_prefix("fp=").filter(|fp| hex(fp, 16)) {
+                (first, Some(fp), after_second.trim_start())
+            } else {
+                (first, None, after_first)
             };
-            (hex(key, 32) && recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint))).then_some(key)
+            let compiler_end = why.is_empty() || known::ends_compiler(why);
+            (compiler_end
+                && hex(key, 32)
+                && recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint)))
+            .then_some(key)
         })
         .collect()
 }
@@ -255,9 +266,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             rest = &rest[made.min(rest.len())..];
                             match (ended, rest.split_first()) {
                                 (Some(why), Some((&n, after))) => {
-                                    // The one it was at.
+                                    // The one it was at: only quarantine compiler crashes/hangs.
                                     println!("pipeline {n} {}: {why}", keys[n]);
-                                    let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
+                                    if known::ends_compiler(&why) {
+                                        let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
+                                    }
                                     lock(&answered).insert(n);
                                     lock(&state).2 += 1;
                                     rest = after;
@@ -690,5 +703,22 @@ mod tests {
         assert_ne!(a, mark_fingerprint("driver2+samplers", "p", "card", false));
         assert_ne!(a, mark_fingerprint("driver+samplers", "p2", "card", false));
         assert_ne!(a, mark_fingerprint("driver+samplers", "p", "card2", false));
+    }
+
+    #[test]
+    fn bad_keys_ignore_non_compiler_exits_while_keeping_crashes() {
+        let k1 = "1".repeat(32);
+        let k2 = "2".repeat(32);
+        let k3 = "3".repeat(32);
+        let k4 = "4".repeat(32);
+        let fp = "abcdef0123456789";
+        let text = format!(
+            "# {k1} fp={fp} exit code: 0xc0000005\n\
+             {k1} fp={fp} exit code: 2\n\
+             {k2} fp={fp} exit code: 0xc0000005\n\
+             {fp} {k3} exit code: 1\n\
+             {k4}\n"
+        );
+        assert_eq!(bad_keys(&text, fp), HashSet::from([k2.as_str(), k4.as_str()]));
     }
 }

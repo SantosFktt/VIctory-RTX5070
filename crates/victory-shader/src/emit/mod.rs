@@ -461,7 +461,8 @@ pub(crate) fn bvh_no_hit_for(
 ///   has one), 64 the dwords of one console load read by one call for every
 ///   four (not on unless asked: `511` is every pass with it), 128 pure
 ///   loop-invariant code motion, 256 adjacent and read-after-read redundant
-///   barrier elimination.
+///   barrier elimination, 512 opt-in reuse of dominated raw SRV loads across
+///   blocks with unbroken memory (`1023` is every pass; default stays `447`).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -2361,14 +2362,14 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(all, 511, "every pass including WIDE");
-        assert_eq!(usual, 447, "every pass except WIDE");
+        assert_eq!(all, 1023, "every pass including WIDE and DOM_LOADS");
+        assert_eq!(usual, 447, "every default pass");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("447")), usual);
-        assert_eq!(parse_shader_opt(Some("511")), all);
+        assert_eq!(parse_shader_opt(Some("1023")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

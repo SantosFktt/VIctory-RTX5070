@@ -1581,12 +1581,28 @@ fn replace_library(dir: &Path, tmp: &Path) -> std::io::Result<bool> {
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
-/// shutdown saves do not race on the same staging file or target rename.
+/// shutdown saves do not race on the same staging file or target rename, and
+/// skipped when the target already holds `bytes`.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
+    static WRITTEN: Mutex<Option<HashMap<PathBuf, [u8; 32]>>> = Mutex::new(None);
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let hash = *blake3::hash(bytes).as_bytes();
+    {
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let map = written.get_or_insert_default();
+        if map.get(path) == Some(&hash) {
+            return Ok(());
+        }
+        if !map.contains_key(path) && std::fs::read(path).ok().as_deref() == Some(bytes) {
+            map.insert(path.to_owned(), hash);
+            return Ok(());
+        }
+    }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp-{}-{n}", std::process::id()));
@@ -1594,6 +1610,8 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
     let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    } else {
+        WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(path.to_owned(), hash);
     }
     res
 }
@@ -2127,6 +2145,20 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn write_atomically_skips_unchanged_bytes_and_updates_when_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("early-pipelines.txt");
+        write_atomically(&target, b"aaa\n").unwrap();
+        let m1 = std::fs::metadata(&target).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        write_atomically(&target, b"aaa\n").unwrap();
+        let m2 = std::fs::metadata(&target).unwrap().modified().unwrap();
+        assert_eq!(m1, m2, "unchanged payload must skip rewriting the file");
+        write_atomically(&target, b"bbb\n").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"bbb\n");
     }
 
     #[test]

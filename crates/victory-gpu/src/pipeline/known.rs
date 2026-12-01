@@ -419,6 +419,22 @@ pub fn count(dir: &Path) -> usize {
     n
 }
 
+/// Whether a warm worker's end reason means the driver's compiler crashed or
+/// hung (`0xC...` NTSTATUS exception or unresponsive/no exit code). Ordinary
+/// exit codes (e.g. `exit code: 2` when a disk fills) do not permanently
+/// quarantine the pipeline in `warm-bad.txt`.
+pub fn ends_compiler(why: &str) -> bool {
+    let Some(code) = why.trim().strip_prefix("exit code: ") else {
+        return true;
+    };
+    let code = code.trim();
+    let parsed = match code.strip_prefix("0x").or_else(|| code.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => code.parse::<i64>().ok().map(|c| c as u32),
+    };
+    parsed.is_none_or(|c| c >= 0xC000_0000)
+}
+
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
     let mut all = Vec::new();
@@ -763,6 +779,16 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_crashes_and_hangs_end_the_compiler() {
+        assert!(ends_compiler("exit code: 0xc0000005"));
+        assert!(ends_compiler("exit code: -1073741819"));
+        assert!(ends_compiler("unresponsive for 45 s"));
+        assert!(ends_compiler("ended the compiler in a run: []"));
+        assert!(!ends_compiler("exit code: 2"));
+        assert!(!ends_compiler("exit code: 1"));
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

@@ -8,7 +8,27 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-12-01 fim da tarde (Antigravity: causa raiz da regressão de ~10 ms após o sync encontrada e corrigida em `scripts/play-5070.ps1` — `VICTORY_SAMPLED_MARKS=0`, `VICTORY_CARD_ALL=0`, `VICTORY_ALLOC_CACHE=1`; 1440p → 4K `DLSS Quality` recuperado para **21,46 fps média / 22,75 med.**, `submit 18,8 ms`, `card 41,8 ms`, `longest 182 ms`).
+Última atualização: 2026-12-01 noite (Antigravity: portes `lobomfz/VIctory-xmem` `PR #81`/`0c918f19`, `PR #100`/`d8fd34b4` e `fd19a206` `DOM_LOADS`; A/B 1440p → 4K `DLSS Quality` com `VICTORY_SHADER_OPT=959` em **22,45 fps média / 21,64 harm. / 23,80 med. / 14,70 mín.**, `longest 155 ms`, `submit 18,7 ms`, `card 40,3 ms`).
+
+## Portes `lobomfz/VIctory-xmem` (`0c918f19`, `d8fd34b4`, `fd19a206` `DOM_LOADS`) (2026-12-01)
+
+- **Auditoria antes de portar (sem duplicação):**
+  - Já presentes na nossa árvore: correção de 32 índices BC7 em `bcpack.rs` (`b73c5c5e`), `checked_add` em `prepare.rs` (`3be78bbf`), guarda de frame antigo em `make.rs::time_for_frame` (`046802d5`), `bink.rs`, pool em `texback.rs`, filtro de chroma em `ambient.rs`, `dsp.rs` (`Convolver`) e os itens de `9f573f8e` portados em `f78dd5b0`.
+  - Exclusivos de Linux/AMD (pulados): `um/` (`37bb30f9`, `9582439b`, `4442ec55`, `f68c5c96`), `native.rs`/`17044460`, `e6ac069b` (`VICTORY_POOL_MOVE` ligado ao rewrite de blocos do `xmem`), `b3cc5974` (`PortHeap`/`beside`), `82d07778` (`um.rs`) e FSR 4 / HW RT.
+- **Mudanças portadas:**
+  - `PR #81` (`0c918f19`, `crates/victory-gpu/src/pipeline/known.rs` + `apps/victory/src/warm.rs`): `known::ends_compiler` garante que só crashes (`0xC...`) e travamentos entrem/permaneçam em `warm-bad.txt` (saídas comuns como disco cheio deixam de quarentenar pipelines); testes `only_crashes_and_hangs_end_the_compiler` e `bad_keys_ignore_non_compiler_exits_while_keeping_crashes`.
+  - `PR #100` (`d8fd34b4`, `crates/victory-gpu/src/pipeline/library.rs`): `write_atomically` pula reescrita/rename em disco quando o hash `blake3` (ou conteúdo no disco) já bate com `bytes`; teste `write_atomically_skips_unchanged_bytes_and_updates_when_changed`.
+  - `fd19a206` (`crates/victory-shader/src/emit/bitcode/opt.rs` + `emit/mod.rs`): passe `DOM_LOADS` no bit **512** (`LICM=128` e `BARRIERS=256` preservados; `DEFAULT=447`, `ALL=1023`), reutilizando `dx.op.rawBufferLoad.*` em SRVs puros (`kind 11`) dominados entre blocos sem escrita intermediária (`memory_regions` + `raw_srv_key`); testes `raw_srv_reuse_requires_dominance_and_an_unbroken_memory_region` e `the_clean_up_switch_parses_or_runs_every_pass`.
+  - `scripts/play-5070.ps1`: após o A/B positivo, ligado `VICTORY_SHADER_OPT='959'` (`447 | 512`) por padrão no launcher.
+- **Checagens e build:** `cargo clean -p victory-shader`, `cargo clippy --workspace --all-targets --locked`, `cargo clippy --workspace --all-targets --all-features --locked`, `victory-shader` (`538 ok, 0 falhas`), `victory-gpu` (`1113 ok, 0 falhas`), `victory` (`93 + 1 + 2 ok, 0 falhas`), `release-zen5` (`3m 24s`); `-WarmUsed` para `959` (`3420 made in 203 s`, `0` erros) e `447` (`1397 made in 26 s`, `0` erros).
+- **A/B 1440p → 4K DLSS Quality no mesmo binário (`scripts\drops.ps1 -Build release-zen5 -Play '-Res 4k -Dlss quality' -Seconds 100`):**
+
+| Rodada | Log | Duração / Quadros | fps média / harm. / med. / mín. | > 50 ms / > 100 ms (longest) | submit / placa / thin | `max_priv` / `max_ws` / `min_avail` MB |
+|---|---|---|---|---|---|---|
+| `domloads-off` (`OPT=447`) | `run-20261201-201828.log` | 102 s / 2246 | 22,14 / 21,21 / 22,90 / 13,80 | 25,6 % / 1,69 % (172 ms) | 19,1 / 40,8 ms / 4,07 µs | 28201 / 24459 / 1113 |
+| **`domloads-on` (`OPT=959`)** | `run-20261201-201354.log` | **103 s / 2270** | **22,45 / 21,64 / 23,80 / 14,70** | **25,0 % / 1,67 % (155 ms)** | **18,7 / 40,3 ms / 4,15 µs** | **29185 / 24413 / 575** |
+
+- **Resultado:** `DOM_LOADS` (`959`) ganhou em todas as métricas (`+0,31 fps` média, `+0,90 fps` na mediana chegando a **23,80 fps**, `longest` caiu de `172 → 155 ms`, `card 40,8 → 40,3 ms`, `submit 19,1 → 18,7 ms`), com `sweeps >= 8 ms` em `8` (`máx 14,8 ms`), 0 crashes, 0 `0x80070057` e prints limpos (`logs\drops\domloads-on-mid1.png`, `domloads-on.png`). Aguardando autorização para `git push` e comentário no PortWatch.
 
 ## Correção da regressão pós-sync (`VICTORY_SAMPLED_MARKS=0`, `CARD_ALL=0`, `ALLOC_CACHE=1`) (2026-12-01)
 
