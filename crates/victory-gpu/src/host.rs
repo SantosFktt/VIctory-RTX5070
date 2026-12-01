@@ -4754,11 +4754,35 @@ enum Step {
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
+/// Coalesces per-list `Step::Refresh` records per host copy (`VICTORY_REFRESH_GATHER=0` disables).
+/// Ported from `Androtim/MiniVI#279`.
+fn refresh_gather() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_GATHER").is_none_or(|v| v != "0"))
+}
+
+fn span_gap() -> usize {
+    static GAP: OnceLock<usize> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_REFRESH_SPAN_GAP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4096)
+    })
+}
+
+fn span_envelope() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_ENVELOPE").is_some_and(|v| v == "1"))
+}
+
 #[derive(Default)]
 struct Deferred {
     framegen_camera: crate::streamline::fsr::camera::Recording,
-    /// Destination, source, bytes.
-    copies: Vec<Step>,
+    /// Deferred list steps in execution order ([`Deferred::steps`] flushes pending refreshes first).
+    steps_raw: Vec<Step>,
+    /// Per-copy refresh ranges coalesced between barriers: `(shadow, from, to)`.
+    pending: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     uploads: Vec<ID3D12Resource>,
     /// Copy sources from [`HostList::upload`]'s pool: the buffer, its size
     /// class, whether it is a shared buffer. Given back to the pool when the
@@ -4841,6 +4865,54 @@ struct Deferred {
 }
 
 impl Deferred {
+    /// Whether any deferred steps or coalesced refreshes have been recorded.
+    fn is_empty(&self) -> bool {
+        self.steps_raw.is_empty() && self.pending.is_empty()
+    }
+
+    /// Returns the list's steps in order, flushing any pending coalesced refreshes first.
+    pub(super) fn steps(&mut self) -> &mut Vec<Step> {
+        if !self.pending.is_empty() {
+            self.flush_refreshes();
+        }
+        &mut self.steps_raw
+    }
+
+    /// Appends pending per-copy refresh spans as [`Step::Refresh`] entries.
+    fn flush_refreshes(&mut self) {
+        for (shadow, from, to) in self.pending.drain(..) {
+            self.steps_raw.push(Step::Refresh(shadow, from, to - from));
+        }
+    }
+
+    /// Records a refresh of `[address, address + len)` on `shadow`, coalescing
+    /// contiguous/nearby spans per host copy when [`refresh_gather`] is enabled.
+    fn push_refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        if !refresh_gather() {
+            if !self.pending.is_empty() {
+                self.flush_refreshes();
+            }
+            self.steps_raw.push(Step::Refresh(shadow.clone(), address, len));
+            return;
+        }
+        let (from, to) = (address, address + len);
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let envelope = span_envelope();
+        let gap = span_gap();
+        if let Some(entry) = self.pending.iter_mut().rev().find(|p| {
+            std::sync::Arc::as_ptr(&p.0) as usize == key
+                && (envelope || (from <= p.2.saturating_add(gap) && p.1 <= to.saturating_add(gap)))
+        }) {
+            entry.1 = entry.1.min(from);
+            entry.2 = entry.2.max(to);
+        } else {
+            self.pending.push((shadow.clone(), from, to));
+        }
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -4869,7 +4941,8 @@ impl Deferred {
         uav_pool::retire_uavs(uavs);
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
-        self.copies.clear();
+        self.steps_raw.clear();
+        self.pending.clear();
         self.uploads.clear();
         self.prelude_uploads.clear();
         self.upload_bytes = 0;
@@ -6292,7 +6365,7 @@ fn blocked_with(written: &[(usize, usize)], runs: &[&HostList], count: bool, fil
     let mut placed: Vec<(usize, usize)> = Vec::new();
     let forwards = place::forwards(written, runs);
     for (n, list) in runs.iter().enumerate() {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        for (i, step) in list.deferred().steps().iter().enumerate() {
             match step {
                 &Step::Copy(dst, src, len) => {
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
@@ -6383,7 +6456,7 @@ fn pending_refresh_spans(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shado
     // if the last writer lands, `stale_of` finds no writes left to resolve.
     let mut places: ByCopy<usize> = ByCopy::default();
     for list in runs {
-        for step in &list.deferred().copies {
+        for step in list.deferred().steps().iter() {
             let Step::Refresh(shadow, address, len) = step else { continue };
             if !shadow.writes_pending() {
                 continue;
@@ -6503,7 +6576,7 @@ fn cut_waiting_on() -> bool {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if next.iter().any(|l| l.deferred().steps().iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
@@ -7135,7 +7208,7 @@ mod beside {
         }
         let mut steps = Vec::new();
         for list in runs {
-            for (i, step) in list.deferred().copies.iter().enumerate() {
+            for (i, step) in list.deferred().steps().iter().enumerate() {
                 if let &Step::Fill(_, src, len, _) = step
                     && read_blocked(&line.written, src, len)
                 {
@@ -7160,7 +7233,7 @@ mod beside {
         };
         let mut fills = Vec::with_capacity(steps.len());
         for list in runs {
-            for (i, step) in list.deferred().copies.iter().enumerate() {
+            for (i, step) in list.deferred().steps().iter().enumerate() {
                 if let &Step::Fill(dst, src, len, _) = step
                     && has(steps, list, i)
                 {
@@ -7674,12 +7747,12 @@ mod late_tests {
         let start = start as usize;
         a.writing(start, 256);
         b.writing(start, 256);
-        first.deferred().copies.extend([
+        first.deferred().steps().extend([
             Step::Refresh(clean.clone(), start, 256),
             Step::Refresh(b.clone(), start + 32, 16),
             Step::Refresh(a.clone(), start + 96, 32),
         ]);
-        second.deferred().copies.extend([
+        second.deferred().steps().extend([
             Step::Refresh(a.clone(), start + 8, 16),
             Step::Refresh(clean, start, 4096),
             Step::Refresh(b.clone(), start + 64, 8),
@@ -7690,6 +7763,46 @@ mod late_tests {
         assert_eq!((spans[0].1, spans[0].2), (start + 32, start + 72));
         assert!(Arc::ptr_eq(&spans[1].0, &a));
         assert_eq!((spans[1].1, spans[1].2), (start + 8, start + 128));
+    }
+
+    #[test]
+    fn deferred_refresh_coalesces_nearby_ranges_and_flushes_at_steps() {
+        use crate::shadow::Shadow;
+        use std::sync::Arc;
+
+        let data = [0u8; 16384];
+        let base = data.as_ptr() as usize;
+        let shadow_a = Shadow::unbacked(base as u64, data.as_ptr() as *mut u8, data.len() as u64, false);
+        let shadow_b = Shadow::unbacked((base + 8192) as u64, data.as_ptr() as *mut u8, 8192, false);
+        let mut deferred = super::Deferred::default();
+        assert!(deferred.is_empty());
+
+        deferred.push_refresh(&shadow_a, base, 256);
+        deferred.steps_raw.push(super::Step::Fill(0x1000, base, 64, None));
+        deferred.push_refresh(&shadow_a, base + 512, 256);
+        deferred.push_refresh(&shadow_b, base + 8192, 128);
+        assert!(!deferred.is_empty());
+
+        let steps = deferred.steps();
+        assert!(matches!(steps[0], super::Step::Fill(..)));
+        assert!(matches!(
+            &steps[1],
+            super::Step::Refresh(s, addr, len) if Arc::ptr_eq(s, &shadow_a) && *addr == base && *len == 768
+        ));
+        assert!(matches!(
+            &steps[2],
+            super::Step::Refresh(s, addr, len) if Arc::ptr_eq(s, &shadow_b) && *addr == base + 8192 && *len == 128
+        ));
+
+        deferred.push_refresh(&shadow_a, base + 1024, 64);
+        deferred.push_refresh(&shadow_a, base + 1152, 64);
+        let count_before = deferred.steps().len();
+        assert_eq!(deferred.steps().len(), count_before);
+        let all = deferred.steps();
+        assert!(matches!(
+            all.last().unwrap(),
+            super::Step::Refresh(s, addr, len) if Arc::ptr_eq(s, &shadow_a) && *addr == base + 1024 && *len == 192
+        ));
     }
 
     /// Copies join only when both ends continue and the whole does not
@@ -7813,7 +7926,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     let mut scratch = SPARE_DECLARED.take().unwrap_or_default();
     for list in runs {
-        for step in &list.deferred().copies {
+        for step in list.deferred().steps().iter() {
             if let Step::GpuWrite(shadow, address, len) = step {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 if !scratch.seen.insert((key, *address, *len)) {
@@ -11419,7 +11532,7 @@ impl HostList {
     /// place among the list's steps; they are there when the list is closed.
     pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
         self.take_coming();
-        let at = self.deferred().copies.len();
+        let at = self.deferred().steps().len();
         let coming = aside::begin(work);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
     }
@@ -11432,10 +11545,9 @@ impl HostList {
         };
         let found = coming.wait();
         let mut deferred = self.deferred();
-        let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        let steps = deferred.steps();
+        let at = at.min(steps.len());
+        steps.splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -11755,7 +11867,7 @@ impl HostList {
     /// Whether any deferred steps or texture state transitions have been
     /// recorded into this list since creation or its last [`HostList::reset`].
     pub(crate) fn has_recorded_work(&self) -> bool {
-        !self.deferred().copies.is_empty()
+        !self.deferred().is_empty()
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
@@ -12321,7 +12433,7 @@ impl HostList {
     pub(crate) fn untouched(&self) -> bool {
         {
             let deferred = self.deferred();
-            if !(deferred.copies.is_empty()
+            if !(deferred.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
@@ -12395,7 +12507,7 @@ impl HostList {
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
         // step.
-        if let Some(Step::Copy(d, s, n)) = deferred.copies.last_mut()
+        if let Some(Step::Copy(d, s, n)) = deferred.steps().last_mut()
             && continues((*d, *s, *n), (dst as usize, src as usize, len))
         {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
@@ -12405,7 +12517,7 @@ impl HostList {
             }
         }
         deferred
-            .copies
+            .steps()
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
         self.changed_something();
@@ -12415,7 +12527,7 @@ impl HostList {
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
         self.deferred()
-            .copies
+            .steps_raw
             .push(Step::Fill(dst as usize, src as usize, len, None));
     }
 
@@ -12444,7 +12556,7 @@ impl HostList {
         let (buffer, gpu, at, to) = self.scratch_alloc_from(&self.shared_scratch, len, true)?;
         let fill = card_steps::FillTo::Buffer(buffer.expect("need_buffer"), at);
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
+        deferred.steps_raw.push(Step::Fill(to as usize, src as usize, len as usize, Some(fill)));
         deferred.filled.insert(key, gpu);
         Some(gpu)
     }
@@ -12465,7 +12577,7 @@ impl HostList {
             if let Some((buffer, gpu, to, shared)) = deferred.constants.get(&key).cloned() {
                 // Its fill, one of the last steps: no longer the card's.
                 let left = shared
-                    || deferred.copies.iter_mut().rev().take(256).any(|step| match step {
+                    || deferred.steps_raw.iter_mut().rev().take(256).any(|step| match step {
                         Step::Fill(dst, _, _, fill_to) if *dst == to => {
                             *fill_to = None;
                             true
@@ -12494,7 +12606,7 @@ impl HostList {
     /// title heap's address, and the slot) shows.
     fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
         self.deferred()
-            .copies
+            .steps_raw
             .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
     }
 
@@ -12502,7 +12614,7 @@ impl HostList {
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone(), 0));
-        self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
+        self.deferred().steps_raw.push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -12517,9 +12629,7 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
+            deferred.push_refresh(shadow, address, len);
         }
     }
 
@@ -12540,7 +12650,7 @@ impl HostList {
         }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
-            deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+            deferred.steps().push(Step::GpuWrite(shadow.clone(), address, len));
         }
     }
 
@@ -12742,7 +12852,7 @@ impl HostList {
                     words.add(k).write_volatile(0);
                 }
             });
-            deferred.copies.push(Step::Host(notes, (0, 0)));
+            deferred.steps_raw.push(Step::Host(notes, (0, 0)));
             drop(deferred);
             if let Some(card) = card {
                 self.zero_card_budget(card);
@@ -13037,7 +13147,7 @@ impl HostList {
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.steps().push(Step::Run(Box::new(work)));
         deferred.title_written();
         drop(deferred);
         self.changed_something();
@@ -13045,19 +13155,19 @@ impl HostList {
 
     /// As [`HostList::defer`], for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work), (0, 0)));
+        self.deferred().steps_raw.push(Step::Host(Box::new(work), (0, 0)));
     }
 
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
     /// memory at `from`.
     pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work), (from, from + len)));
+        self.deferred().steps_raw.push(Step::Host(Box::new(work), (from, from + len)));
     }
 
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        self.deferred().copies.push(Step::Texture(staging));
+        self.deferred().steps_raw.push(Step::Texture(staging));
     }
 
     /// The list's copies of a title texture read what the card detiles
@@ -13072,7 +13182,7 @@ impl HostList {
     /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Texture(upload.staging()));
+        deferred.steps_raw.push(Step::Texture(upload.staging()));
         deferred.prelude_uploads.push(upload);
         self.has_prelude_uploads.store(true, Ordering::Relaxed);
     }
@@ -13116,7 +13226,7 @@ impl HostList {
         let destination = chunk.data;
         let mut deferred = self.deferred();
         deferred.plane_uploads.push((chunk, size));
-        deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
+        deferred.steps_raw.push(Step::Plane(read, Box::new(move || fill(destination))));
         Some(source)
     }
 
@@ -13133,7 +13243,7 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        for (i, step) in self.deferred().copies.iter().enumerate() {
+        for (i, step) in self.deferred().steps().iter().enumerate() {
             if let &Step::Copy(dst, src, len) = step {
                 if taken(i) {
                     batch.flush_copy();
@@ -13415,7 +13525,7 @@ static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atom
 fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for list in runs {
-        for step in &list.deferred().copies {
+        for step in list.deferred().steps().iter() {
             if let Step::Refresh(shadow, at, len) = step
                 && shadow.guarded_copy()
             {
@@ -14174,7 +14284,7 @@ impl Batch {
         // (Most come several times on end.)
         let mut last = (0, 0);
         for list in runs {
-            for step in &list.deferred().copies {
+            for step in list.deferred().steps().iter() {
                 let Step::Refresh(shadow, address, len) = step else {
                     continue;
                 };
@@ -14294,7 +14404,7 @@ impl Batch {
             if parts.contains(&n) {
                 self.touches.push(Touch::Part);
             }
-            for step in &list.deferred().copies {
+            for step in list.deferred().steps().iter() {
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
@@ -14458,7 +14568,7 @@ impl Batch {
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         'steps: for list in runs {
-            for (i, step) in list.deferred().copies.iter().enumerate() {
+            for (i, step) in list.deferred().steps().iter().enumerate() {
                 touches.push(match step {
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;

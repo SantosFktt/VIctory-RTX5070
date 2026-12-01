@@ -21,7 +21,7 @@ const LONGEST: usize = 0x1000;
 pub(super) fn before(written: &[(usize, usize)], runs: &[&HostList]) -> Vec<(usize, usize, Vec<u8>)> {
     let mut seen = Vec::new();
     for list in runs {
-        for step in &list.deferred().copies {
+        for step in list.deferred().steps().iter() {
             if let &Step::Fill(_, src, len, _) = step
                 && len <= LONGEST
                 && touches(written, src, src + len)

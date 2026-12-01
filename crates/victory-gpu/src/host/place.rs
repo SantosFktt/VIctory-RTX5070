@@ -295,7 +295,7 @@ pub(super) enum Waits {
 pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>, forwards: &[Forward]) -> bool {
     join_ranges(&mut ranges, []);
     runs.iter().enumerate().any(|(n, list)| {
-        list.deferred().copies.iter().enumerate().any(|(i, step)| match step {
+        list.deferred().steps().iter().enumerate().any(|(i, step)| match step {
             &Step::Copy(_, src, len) => touches(&ranges, src, src + len),
             &Step::Fill(_, src, len, _) => !forwarded(forwards, n, i) && touches(&ranges, src, src + len),
             Step::Texture(staging) => {
@@ -342,7 +342,7 @@ pub(super) fn forwards(written: &[(usize, usize)], runs: &[&HostList]) -> Vec<Fo
     }
     let mut standing = Standing::default();
     for (n, list) in runs.iter().enumerate() {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        for (i, step) in list.deferred().steps().iter().enumerate() {
             match step {
                 &Step::Fill(_, src, len, _) => found.extend(standing.fill((n, i), src, len)),
                 &Step::Copy(dst, _, len) => standing.written(dst, len),
@@ -657,7 +657,7 @@ impl HostList {
         to.gpu_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
         deferred.placed_written.push((dst, dst + len, to.clone()));
-        deferred.copies.push(Step::Placed(Placed {
+        deferred.steps().push(Step::Placed(Placed {
             dst,
             src,
             len,
@@ -964,7 +964,7 @@ mod tests {
         let (buf2, gpu2) = list.place_constant(dst + 256, 256).expect("second slice inside placed copy");
         assert_eq!(gpu1 % 256, 0);
         assert_eq!(gpu2 % 256, 0);
-        assert!(!list.deferred().copies.iter().any(|s| matches!(s, super::Step::Fill(..))));
+        assert!(!list.deferred().steps().iter().any(|s| matches!(s, super::Step::Fill(..))));
 
         let (out, out_ptr) = host.shared_buffer(512).unwrap();
         // SAFETY: `list` is open; offsets match `gpu1`/`gpu2` inside `buf1`/`buf2`.

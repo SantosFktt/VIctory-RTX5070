@@ -5527,28 +5527,42 @@ impl HostHeap {
 
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
+        self.twin_inner(index, false)
+    }
+
+    fn twin_inner(&self, index: u32, settled: bool) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu_inner(self.raw + index, settled)))
     }
 
     /// The raw twin of slot `index` was made by this thread ([`make_twinned`]),
     /// or is a null view if it was not.
     fn twin_made(&self, index: u32, made: bool) {
+        self.twin_made_inner(index, made, false);
+    }
+
+    fn twin_made_inner(&self, index: u32, made: bool, settled: bool) {
         if !made {
-            return self.clear_twin(index);
+            return self.clear_twin_inner(index, settled);
         }
         if let Some(shown) = self.twins.get(index as usize) {
-            self.put_twin(index);
+            if self.twin_inner(index, settled).is_some() {
+                self.copy_to_inner(self.raw + index, 1, settled);
+            }
             shown.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// The raw twin of slot `index` is a null view again.
     fn clear_twin(&self, index: u32) {
+        self.clear_twin_inner(index, false);
+    }
+
+    fn clear_twin_inner(&self, index: u32, settled: bool) {
         if let Some(made) = self.twins.get(index as usize)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            null_buffer_view(self.at(self.raw + index));
-            self.put(self.raw + index);
+            null_buffer_view(self.at_inner(self.raw + index, settled));
+            self.copy_to_inner(self.raw + index, 0, settled);
         }
     }
 
@@ -5745,6 +5759,32 @@ impl HostHeap {
         gpu: u64,
         size: u32,
     ) {
+        self.constant_at_with_base_inner(index, buffer, buffer_gpu, gpu, size, false);
+    }
+
+    /// Like [`HostHeap::constant_at_with_base`], assuming the caller already
+    /// called `crate::host::settle()` once for the batch (ported from
+    /// `Androtim/MiniVI#279`).
+    pub(crate) fn constant_at_settled(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: u64,
+        gpu: u64,
+        size: u32,
+    ) {
+        self.constant_at_with_base_inner(index, buffer, buffer_gpu, gpu, size, true);
+    }
+
+    fn constant_at_with_base_inner(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: u64,
+        gpu: u64,
+        size: u32,
+        settled: bool,
+    ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -5755,11 +5795,11 @@ impl HostHeap {
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
             host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
+                .CreateConstantBufferView(Some(&desc), self.at_inner(index, settled))
         };
-        self.put(index);
+        self.copy_to_inner(index, 0, settled);
         // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
+        let twin = self.twin_inner(index, settled).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
             let first = (gpu - buffer_gpu) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -5778,7 +5818,7 @@ impl HostHeap {
             // SAFETY: as above, and a slot of our heaps.
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
         }
-        self.twin_made(index, twin.is_some());
+        self.twin_made_inner(index, twin.is_some(), settled);
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
@@ -5817,23 +5857,28 @@ impl HostHeap {
     /// a slot of this thread's in a heap the card does not see
     /// ([`staged`]), or the slot itself.
     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        staged(self.sampler, 0).unwrap_or_else(|| self.cpu(index))
+        self.at_inner(index, false)
+    }
+
+    fn at_inner(&self, index: u32, settled: bool) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        staged(self.sampler, 0).unwrap_or_else(|| self.cpu_inner(index, settled))
     }
 
     /// The descriptor this thread made last ([`HostHeap::at`]) goes to slot
     /// `index`.
     fn put(&self, index: u32) {
-        self.copy_to(index, 0);
+        self.copy_to_inner(index, 0, false);
     }
 
     /// The raw twin this thread made last goes to that of slot `index`.
+    #[allow(dead_code)]
     fn put_twin(&self, index: u32) {
         if self.twin(index).is_some() {
-            self.copy_to(self.raw + index, 1);
+            self.copy_to_inner(self.raw + index, 1, false);
         }
     }
 
-    fn copy_to(&self, to: u32, which: u32) {
+    fn copy_to_inner(&self, to: u32, which: u32, settled: bool) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -5847,13 +5892,19 @@ impl HostHeap {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
         // SAFETY: a slot of our heap, and one of this thread's heap slots.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
+        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu_inner(to, settled), from, kind) };
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.cpu_inner(index, false)
+    }
+
+    fn cpu_inner(&self, index: u32, settled: bool) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         // Lists already sent read the slot as it is: new memory a view
         // could show is waited for first (`VICTORY_RESIDENT_LATER`).
-        crate::host::settle();
+        if !settled {
+            crate::host::settle();
+        }
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }

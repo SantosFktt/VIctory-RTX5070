@@ -1179,6 +1179,11 @@ pub(crate) fn constant_slots_batch(
     buffer_gpu: u64,
     slots: impl IntoIterator<Item = (usize, u32, u64, u32)>,
 ) {
+    static HOIST_SETTLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let hoist = *HOIST_SETTLE.get_or_init(|| std::env::var_os("VICTORY_CONST_SLOTS_BATCH").is_none_or(|v| v != "0"));
+    if hoist {
+        crate::host::settle();
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut cached: (usize, Option<&host::HostHeap>) = (0, None);
     for (heap, index, gpu, size) in slots {
@@ -1195,7 +1200,11 @@ pub(crate) fn constant_slots_batch(
             resolved
         };
         if let Some(host) = host {
-            host.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
+            if hoist {
+                host.constant_at_settled(index, buffer, buffer_gpu, gpu, size);
+            } else {
+                host.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
+            }
         }
     }
 }
