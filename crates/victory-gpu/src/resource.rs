@@ -3002,12 +3002,17 @@ pub(crate) fn let_go_idle() {
     // frame, holding the table every title thread that makes or releases a
     // texture waits for, 10 to 63 ms a second in the boat scene under memory
     // pressure (runs sweepA/B/C, 2026-11-30).
-    let scan_began = std::time::Instant::now();
+    // Each look's time counts from its own start: counted from the sweep's,
+    // the look by age (37 ms over 196,000 textures) left the eviction after it
+    // no time at all, and the card stayed over its budget for minutes (the
+    // user's session of 2026-12-01, 00:14-00:20, with a 4.3 s freeze). The
+    // eviction by age itself has no ceiling: it is what makes room on the card.
     let budgeted = crate::host::sweep_idle() && flush == 0;
-    let out_of_time_after = |looked: usize, ms: u64| {
-        budgeted && looked % 64 == 0 && scan_began.elapsed() >= std::time::Duration::from_millis(ms)
+    let out_of_time_after = |looked: usize, ms: u64, since: std::time::Instant| {
+        budgeted && looked % 64 == 0 && since.elapsed() >= std::time::Duration::from_millis(ms)
     };
-    let out_of_time = |looked: usize| out_of_time_after(looked, SWEEP_LOOK_MS);
+    let streamed_began = std::time::Instant::now();
+    let out_of_time = |looked: usize| out_of_time_after(looked, SWEEP_LOOK_MS, streamed_began);
     let mut lap = LetGoLaps::new(fn_began);
     lap.lap(0);
     let all = textures();
@@ -3075,9 +3080,12 @@ pub(crate) fn let_go_idle() {
         FROM.store(if looked == PART || stopped { next } else { 0 }, Relaxed);
     }
     lap.lap(2);
-    // With a limit, the longest idle first.
+    // With a limit, the longest idle first. (A limit of nothing lets nothing go:
+    // the loop below stops at once, so the look and its sort are left out. With
+    // the card a little under its line it was 7-14 ms over 140,000-177,000
+    // textures every second for nothing, the user's session of 2026-12-01.)
     let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
+    if most != u64::MAX && most > 0 {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
@@ -3114,7 +3122,7 @@ pub(crate) fn let_go_idle() {
             break;
         }
         let ms = if part == PART { SWEEP_LOOK_MS } else { SWEEP_CARD_LOOK_MS };
-        if looked > 0 && out_of_time_after(looked, ms) {
+        if part != 0 && looked > 0 && out_of_time_after(looked, ms, began) {
             // From this one on at the next sweep (by age: the oldest, looked up again).
             if resumable {
                 FROM.store(at, Relaxed);

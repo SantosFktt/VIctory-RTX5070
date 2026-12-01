@@ -10,6 +10,13 @@
 
 Última atualização: 2026-11-30 noite (diagnóstico do stutter no tiroteio: tradução das listas satura a CPU).
 
+## 2026-12-01 (madrugada, Claude): sessão gravada do usuário com a versão nova
+
+- **Partida `logs\run-20261130-210231.log` (00:02–00:20 UTC) + vídeos dele no Drive** (gravados por Moonlight numa placa integrada; pixelização é da gravação): `2026-12-01 00-03-27.mp4` (9,5 min: cutscenes da prisão, lancha, pântano, acampamento, briga no barraco) e `00-19-04.mp4` (hidroavião à noite com tempestade, 11–14 fps). Painel F3: **perfil Series S**, cena 1280x720 → 1920x1080 DLSS Quality, GPU ocupada 40–41 ms no pesado (6–8 mil desenhos), CPU do jogo 66–72 %, PC 75–81 %.
+- Picos > 100 ms caíram pra um dígito por minuto na maior parte; mas no trecho pesado (00:09–00:19) 236–472 quadros > 50 ms por minuto (20–24 fps): a `victory-submit` trabalha 33–45 ms e a placa 24–44 ms por quadro. Os dois no limite.
+- **Bug meu achado e corrigido:** o teto de tempo das varreduras de texturas contava desde o começo da faxina; a coleta por idade (140–196 mil texturas, 7–37 ms) deixava o despejo por idade sem tempo nenhum. A VRAM subiu de 8,2 para 11,1 GB e **ficou acima do orçamento de 00:14:41 em diante** (11,3 de 11,0 GB às 00:18:03), com um congelamento de **4,3 s** às 00:17–18 e piores minutos depois. Agora: despejo por idade sem teto (é o que libera a placa); cada varredura conta o teto do próprio início; e com meta zero (`most == 0`) a coleta por idade é pulada (mesmo resultado, sem os ~10 ms por segundo).
+- Placa no hidroavião noturno: 25 → 34 ms por quadro (66 ms às 00:19:45, já com a VRAM estourada), espalhado por centenas de passes. Precisa de perfil de GPU (Nsight/PIX) numa etapa própria.
+
 ## 2026-11-30 (noite, Claude): stutter no tiroteio — diagnóstico (em andamento)
 
 - **Pedido do usuário (19:40):** "transformar em algo mais próprio pra PC", ainda injogável em trocação de tiro, muito stutter.
