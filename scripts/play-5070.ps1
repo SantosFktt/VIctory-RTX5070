@@ -127,8 +127,8 @@ try {
     }
 } catch { }
 
-$fhRes = if (-not $SeriesS -and $Res -eq '1080') {
-    $moreMap.VICTORY_NATIVE_SIZE = '1920x1080'
+$fhRes = if ($Res -eq '1080') {
+    if (-not $SeriesS) { $moreMap.VICTORY_NATIVE_SIZE = '1920x1080' }
     '1440'
 } else {
     $Res
