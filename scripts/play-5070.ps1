@@ -126,6 +126,11 @@ $moreMap = [ordered]@{
     VICTORY_TEXTURE_SOFT_MB        = '3000'
     # Enable opt-in DOM_LOADS (bit 512 | default 447 = 959; A/B 1440p->4K: med 22.90->23.80, longest 172->155 ms):
     VICTORY_SHADER_OPT             = '959'
+    # Async submission overlap (2026-12-01, RTX 5070 1440p->4K A/B, p1-overlap vs p1-ctrl):
+    # - SEND_BESIDE=1 + SEND_FREE_FIRST=1 cut ~5.8-6.1 submissions (~50 lists/frame) ahead before
+    #   flight waits: 23.42->23.50 fps (med 24.65->24.75), >50ms 485->477, longest 182.1->163.8 ms.
+    VICTORY_SEND_BESIDE            = '1'
+    VICTORY_SEND_FREE_FIRST        = '1'
 }
 if ($NoMenu) {
     $moreMap.VICTORY_FULLSCREEN = '1'
