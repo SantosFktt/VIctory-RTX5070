@@ -131,6 +131,10 @@ $moreMap = [ordered]@{
     #   flight waits: 23.42->23.50 fps (med 24.65->24.75), >50ms 485->477, longest 182.1->163.8 ms.
     VICTORY_SEND_BESIDE            = '1'
     VICTORY_SEND_FREE_FIRST        = '1'
+    # ReBAR direct VRAM sends over PCIe 5.0 x16 (2026-12-02, RTX 5070 1440p->4K A/B, pcie5-sendbar vs pcie5-base):
+    # - Requires PCIe 4.0/5.0 (it slightly regressed at PCIe 3.0); at PCIe 5.0 x16: 23.79->24.52 fps
+    #   (harm 23.15->23.93, med 24.80->25.55, min 16.5->17.3, longest 149.9->138.8 ms, submit 16.40->16.03 ms).
+    VICTORY_SEND_BAR               = '1'
 }
 if ($NoMenu) {
     $moreMap.VICTORY_FULLSCREEN = '1'
