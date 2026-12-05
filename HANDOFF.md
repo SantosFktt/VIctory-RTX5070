@@ -25,8 +25,9 @@
   Na próxima sessão as mesmas passadas travavam de novo.
 - **Correção (`host/menu.rs` `keep_pipelines`, ligada por padrão; `VICTORY_MENU_KEEP_PIPELINES=0` = antes):**
   grava a biblioteca antes de sair/reiniciar, mas não antes de "limpar cache de shaders". Loga
-  "settings menu: host pipelines saved before the end ms=...". Ainda não foi exercitada no jogo (o menu lê o
-  teclado real, não `VICTORY_KEYS`): conferir essa linha no próximo log do usuário.
+  "settings menu: host pipelines saved before the end ms=...". **Conferido no jogo pelo usuário**
+  (`victory-nvidia-20261205-033536.log`): saída pelo F1 gravou 19 pipelines novos (biblioteca 614,2 → 616,2 MB)
+  em 1,1 s antes de fechar.
 - **Iluminação:** a passagem de cena escura para clara e vice-versa leva 3-8 s para assentar (luma média dos prints
   cam1 b: 195→172→130→116; cam3 b: 35→36→48→55), que é a adaptação de exposição do título. Nova chave
   `VICTORY_AMBIENT_FOLLOW` (média lenta do substituto de luz indireta, padrão 0,04/quadro): `0.15` sem
