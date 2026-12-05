@@ -337,7 +337,25 @@ fn room(cap: u64, free: u64) -> u64 {
 /// fraction of it on a small host: these sit in L0, and with under 24 GiB of
 /// RAM the L0 caches of ours add up past the 8 GiB Windows gives the card
 /// (issue #1520).
+///
+/// `VICTORY_SEND_KEPT_MB` sets it (opt-in). With `VICTORY_SEND_BAR=1` on an
+/// RTX 5070 (Series X, 4K DLSS Quality, standing in the open world,
+/// 2026-12-05) submissions had ~180 MiB in use at once and 248 MiB spare, so
+/// each give-back of a 64 MiB buffer went past the 256 MiB line and let go
+/// the largest spare: a 64 MiB card buffer was made and let go again every
+/// 1-5 s, and making it was the "copies in the card's memory: taken" span of
+/// 20-31 ms in a third of the frames over 60 ms.
 fn kept() -> u64 {
+    static SET: OnceLock<Option<u64>> = OnceLock::new();
+    let set = SET.get_or_init(|| {
+        std::env::var("VICTORY_SEND_KEPT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+    });
+    if let Some(bytes) = *set {
+        return bytes;
+    }
     match (on_card(), crate::residency::small_host_ram()) {
         (true, true) => 64 << 20,
         (true, false) => 256 << 20,

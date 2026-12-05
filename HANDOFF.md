@@ -8,9 +8,27 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-12-05 (Claude: A/B de `-LeanRam` sem ganho, fica opt-in; cena de teste agora é a casa do Jason no mundo aberto).
+Última atualização: 2026-12-05 (Claude: `VICTORY_SEND_KEPT_MB=512` ligado no `play-5070.ps1` — acaba com a recriação de buffers de envio de 64 MiB; picos > 100 ms caem; a cena de teste agora é o mundo aberto).
 
-## `-LeanRam` + `VICTORY_PRESSURE_FREE_MB` (2026-12-02 → 12-05, em andamento)
+## Picos de 60-90 ms parado na casa do Jason × `VICTORY_SEND_KEPT_MB` (2026-12-05, ganho)
+
+- **Como medir agora (o save do usuário está no mundo aberto):** scratchpad `tl-run.ps1` = `drops.ps1` + restaura o backup do save ao fim. Script equivalente: `drops.ps1 -Build <b> -Env <env> -Play '-Res 4k -Dlss quality' -Seconds 100 -Out logs\drops\<nome>` e depois copiar `C:\gta6\victory-data\saves-backup-20261205-0025` de volta para `victory-data\7952987A\saves`.
+- **Forma do quadro (release-zen5, `run-20261205-002717`):** a entrada no mundo trava 2,7-3,3 s uma única vez (passagem do loading → jogo, não é stutter de jogo); depois ~44 ms constantes (22-23 fps) com 2-3 quadros de 70-90 ms a cada ~2 s.
+- **Linha do tempo (`diag-zen5`, `VICTORY_TIMELINE=95+110+125+140+155,60,...`, `logs\tl\jason2.*.txt` + `jason.130.txt`, 19 quadros > 60 ms):** quadro constante = thread de render do jogo ~21 ms + `victory-list` ~17 ms. Nos picos, a causa varia; somando o tempo dos nossos spans: **`copies in the card's memory: taken` 154 ms (causa nº 1 em 5 dos 19)**, placa 114+86, `a landing's job` 76, `submit: the sweep` 68, `a texture's refresh` 60, `streaming: a request` 42 (1 pico de 41 ms esperando o DirectStorage).
+- **Causa do `taken`:** a linha "submission send memory since the last sweep" mostra `made=1 made_mib=64 let_go=1 let_go_mib=64` a cada 1-5 s com `spare_mib=248`, `needed_at_once_mib≈180`. `send::kept()` limita as sobras a 256 MiB (VRAM com `SEND_BAR`), e `give_back` descarta a **maior** sobra quando passa do limite: o buffer de 64 MiB que acabou de voltar sai, e o próximo envio grande cria outro (CreateCommittedResource + map de 64 MiB na VRAM dentro do `send::take`).
+- **Mudança:** `crates/victory-gpu/src/host/send.rs` `kept()` aceita `VICTORY_SEND_KEPT_MB` (opt-in; sem a chave nada muda). A/B `512` × padrão, ordem on1 → base1 → base2 → on2 (`logs\drops\kept-*`, `release-zen5`, 20 relatórios). A cena variou entre corridas (≈8,5 mil draws = casa; ≈6,5 mil = cutscene no quarto, com barras pretas no print), então o pareamento é por cena:
+
+| Rodada | Log | draws | fps média / harm. / med. / mín. | > 50 ms / > 100 ms (longest) | submit / placa |
+|---|---|---|---|---|---|
+| **kept-on1 (512)** | `run-20261205-005310.log` | 8821 | **20,94 / 20,49** / 21,85 / **11,30** | **12,1 % / 0,22 %** (2676) | **24,3** / 40,7 ms |
+| kept-base1 | `run-20261205-005552.log` | 8495 | 20,51 / 19,65 / 21,85 / 9,20 | 26,3 % / 0,59 % (2663) | 36,5 / 39,9 ms |
+| **kept-on2 (512)** | `run-20261205-010102.log` | 6501 | 21,62 / **21,40** / 22,20 / **14,30** | **11,2 % / 0,35 %** (2723) | 22,6 / 39,8 ms |
+| kept-base2 | `run-20261205-005826.log` | 6481 | 21,70 / 20,66 / 22,90 / 8,60 | 12,5 % / 0,44 % (2692) | 22,4 / 39,2 ms |
+
+- **Resultado: mantido, `VICTORY_SEND_KEPT_MB=512` ligado no `play-5070.ps1`** (no código o padrão continua 256). Com 512 as sobras sobem até ~424 MiB e não se cria mais buffer de envio depois do aquecimento; com 256 a recriação de 32/64 MiB continua (`04:00:40`, `04:00:44`…). Os picos > 100 ms caem e a mínima/harmônica sobem nos dois pares; média de fps ≈ igual (o limite de ~44 ms/quadro continua sendo GPU ~40 ms + thread de render do jogo ~21 ms + tradução ~17 ms). Sem erro novo, prints limpos (`kept-on2.png`). Custo: até +256 MiB de VRAM (BAR). `longest` de ~2,7 s é a entrada no mundo, igual em todas.
+- **Próximo:** os outros spans dos picos: `a landing's job` (76 ms somados), `submit: the sweep` (68), `a texture's refresh` (60), `streaming: a request` (42, espera do DirectStorage).
+
+## `-LeanRam` + `VICTORY_PRESSURE_FREE_MB` (2026-12-02 → 12-05, sem ganho)
 
 - **Ideia (sessão de 2026-12-02, deixada sem commit):** neste PC de 32 GB o título segura ~24 GB e sobra ~3 GB livres a sessão inteira, então `residency::next_pressure` (entra em pressão com ≤ 3 GiB livres) fica ligado sempre e a varredura de texturas de 1 Hz (9-13 ms na thread de envio) roda o tempo todo, mesmo com ~35 GB de commit sobrando.
 - **Mudanças:** `crates/victory-gpu/src/residency.rs` ganhou `VICTORY_PRESSURE_FREE_MB` (linha de RAM livre; padrão continua 3 GiB, sai acima de linha + 2 GiB; `0` = só a linha de commit vale) + teste `the_free_ram_line_moves_with_its_switch_and_the_commit_line_stays`. `scripts/play-5070.ps1 -LeanRam` (opt-in): caches L0 com os tamanhos de PC de 16 GB (`WINDOW_KB=1024`, `WINDOW_TAILS=1`, `BUFFERS_AHEAD=512`, `UPLOAD_POOL_MB=128`, `EXACT_POOL_MB=64`, `BUFFER_POOL=0`) + `PRESSURE_FREE_MB=1536`.

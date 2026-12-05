@@ -137,6 +137,10 @@ $moreMap = [ordered]@{
     # - Requires PCIe 4.0/5.0 (it slightly regressed at PCIe 3.0); at PCIe 5.0 x16: 23.79->24.52 fps
     #   (harm 23.15->23.93, med 24.80->25.55, min 16.5->17.3, longest 149.9->138.8 ms, submit 16.40->16.03 ms).
     VICTORY_SEND_BAR               = '1'
+    # Send-memory spares kept on the card: 512 MiB instead of 256 (2026-12-05, 4K DLSS Quality in the open world).
+    # At 256 a 64 MiB send buffer was made and let go every 1-5 s (20-31 ms "taken" spikes); at 512 none after warm-up.
+    # Paired by scene: >100 ms 0.59->0.22 % and 0.44->0.35 %, >50 ms 26.3->12.1 % and 12.5->11.2 %, min 9.2->11.3 and 8.6->14.3.
+    VICTORY_SEND_KEPT_MB           = '512'
 }
 if ($LeanRam) {
     # Opt-in (2026-12-02): the layer's L0 caches use the 16 GB-PC sizes on this 32 GB PC. The title alone holds
