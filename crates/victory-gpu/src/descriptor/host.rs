@@ -5408,12 +5408,19 @@ impl HostHeap {
         for slot in at..at.saturating_add(n).min(self.dynamic) {
             if slots.is_taken(slot) == Some(true)
                 && let Some(kept) = self.kept.get((self.count + slot) as usize)
-                && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
-                if let Some(raw) = self.kept_raw.get((self.count + slot) as usize) {
+                let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+                // The hint goes first, so a look at it without the lock
+                // ([`HostHeap::holds`]) never finds a slot emptied here
+                // showing what it held.
+                if kept.is_some()
+                    && let Some(raw) = self.kept_raw.get((self.count + slot) as usize)
+                {
                     raw.store(0, std::sync::atomic::Ordering::Release);
                 }
-                retired.push(resource);
+                if let Some(resource) = kept.take() {
+                    retired.push(resource);
+                }
             }
         }
     }
@@ -5620,9 +5627,41 @@ impl HostHeap {
         }
     }
 
+    /// Whether slot `index` keeps `resource` already, by its lock-free hint
+    /// alone (`VICTORY_KEEP_FAST=1`; off: always `false`, the slot's lock
+    /// decides as before).
+    ///
+    /// Why: the translating threads bind tables for each of ~60,000 calls a
+    /// frame, and nearly every slot they keep holds what it held: in the open
+    /// world on an RTX 5070 (2026-12-05, profile thin-1205) the slot locks
+    /// were 5.3 % of the `victory-list` samples (11 % of their working time),
+    /// 2 of it in `keep_ref`, and the GPU stood ~7 ms a frame waiting for
+    /// those threads (PIX timing capture pix1).
+    ///
+    /// Why it is right: the hint is written under the slot's lock before the
+    /// slot changes ([`HostHeap::keep_ref`], [`HostHeap::take_kept`]), and a
+    /// resource the slot holds is alive, so no other live object has its
+    /// address: a hint equal to `resource` means the slot holds it or is
+    /// being made to by a thread under the lock, as if this call came after.
+    fn holds(&self, index: u32, resource: Option<&ID3D12Resource>) -> bool {
+        use windows::core::Interface;
+        if !crate::asked_for!("VICTORY_KEEP_FAST") {
+            return false;
+        }
+        let raw = resource.map_or(0, |r| r.as_raw() as usize);
+        raw != 0
+            && self
+                .kept_raw
+                .get(index as usize)
+                .is_some_and(|hint| hint.load(std::sync::atomic::Ordering::Acquire) == raw)
+    }
+
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
     /// holds the same COM object returns without cloning (`AddRef`/`Release`).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        if self.holds(index, resource) {
+            return;
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
