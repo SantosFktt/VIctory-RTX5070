@@ -5902,6 +5902,11 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// Whether a title compute queue's submission it is, for the timeline:
+    /// [`two_queues::title_kind`] is the publishing thread's, and the sender
+    /// is another thread (it said 0 ms of compute queues with the split on).
+    #[cfg(feature = "diagnostics")]
+    compute: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -10208,7 +10213,7 @@ impl Host {
         };
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
-        crate::timeline::sent(sending, h.fence, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+        crate::timeline::sent(sending, h.fence, stamp, h.compute);
         self.card_sent();
         if let Err(e) = signalled {
             fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -10836,6 +10841,8 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                #[cfg(feature = "diagnostics")]
+                compute: two_queues::title_kind() == Some(two_queues::COMPUTE),
             };
             let sent = Sent {
                 number: this_submission,

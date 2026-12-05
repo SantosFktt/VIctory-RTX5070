@@ -8,7 +8,19 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-12-05 (Claude: `VICTORY_SEND_KEPT_MB=512` ligado no `play-5070.ps1` — acaba com a recriação de buffers de envio de 64 MiB; picos > 100 ms caem; a cena de teste agora é o mundo aberto).
+Última atualização: 2026-12-05 madrugada (Claude: limite é a GPU com ~26 ms fixos que não escalam com resolução; fila de compute assíncrona vale no máximo ~3 ms — não feita; correção da medida do timeline).
+
+## Limite de GPU na configuração real do usuário (2026-12-05)
+
+- **Configuração que o usuário joga** (`C:\gta6\victory-home\victory-settings.txt`, gravado pelo F1): Series X, `VICTORY_MENU_RES=1080to1440`, `VICTORY_MENU_DLSS=balanced`, preset K, `VICTORY_MENU_FRAMEGEN=3` (DLSS FG ×3). As medições anteriores (4K Quality) eram mais pesadas que isso.
+- **Medições (`release-zen5`, mundo aberto, 20 relatórios, sem FG):**
+  - `-Res 1080to1440 -Dlss balanced` (`run-20261205-011206`, casa, 8834 draws): **26,98 / 24,80 / 28,10 fps**, placa 30,2 ms, **98 % ocupada**.
+  - `-Res 1080to1440 -Dlss performance` (`run-20261205-011526`, cutscene, 6500 draws): 29,18 / 27,02 / 30,65, placa 28,1 ms.
+  - Mesma cutscene em 4K Quality (`kept-on2`, 6501 draws): placa 39,8 ms. **Com ~7× menos pixels a placa só cai 39,8 → 28,1 ms: ~26 ms por quadro não dependem da resolução.** Baixar o DLSS rende pouco.
+  - O custo por lista (`cardmeter`, "by what they bind") é espalhado: a maior leva ~3-4 ms de 41; sem culpado único.
+- **Fila de compute assíncrona (`VICTORY_ASYNC_QUEUE=plan`):** por quadro, 16 envios da fila direta do jogo e 11 das filas de compute (14,5 listas); só 0,6-0,9 sem espera entre filas, 7 exigiriam mover estado de textura na fila direta antes. **Tempo de placa dos envios de compute: 3,1 ms/quadro** (`logs\tl\aq2.110.txt`, `aq2.135.txt`, diag com plan + timeline) → o máximo que uma fila própria poderia sobrepor é ~10 %; com as esperas, menos. **Não construída** (obra grande: listas de compute precisam ser tipadas na criação, estados de leitura duplos, etc.; ver `host/two_queues.rs`).
+  - Correção: a linha do timeline "of the card's running, the submissions of the title's compute queues" dava sempre 0 com `VICTORY_SUBMIT_SPLIT` (o `victory-send` não tem o `title_kind()` da thread que publica). `Handoff` agora leva `compute` (só diag), `host.rs`.
+- **Próximas ideias:** entender os ~26 ms fixos de placa (barreiras globais UAV ~626/quadro, listas pequenas: 243 listas/quadro; precisaria de captura com Nsight/PIX — pedir ao usuário antes de instalar algo); a CPU (`submit` 22-25 ms) ficaria no limite logo atrás.
 
 ## Picos de 60-90 ms parado na casa do Jason × `VICTORY_SEND_KEPT_MB` (2026-12-05, ganho)
 
