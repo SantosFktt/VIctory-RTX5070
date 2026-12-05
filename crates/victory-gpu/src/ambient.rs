@@ -291,6 +291,19 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
 }
 
+/// How far the room's slow mean (the light of what is off screen, and a
+/// fifth of every point's) moves towards the frame's each time
+/// (`VICTORY_AMBIENT_FOLLOW=<share>`, 0.01 to 1; default 0.04: about 25
+/// frames, three seconds to settle at 25 fps). Larger: the light after a
+/// turn of the camera settles sooner, and flickers more with what is seen.
+fn follow() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_FOLLOW").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| (0.01..=1.0).contains(v)).unwrap_or(0.04)
+    })
+}
+
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
 fn air() -> f32 {
@@ -1142,7 +1155,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let (least, most) = bounds();
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
-    words[8] = 0.04f32.to_bits();
+    words[8] = follow().to_bits();
     words[MOST] = most.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();

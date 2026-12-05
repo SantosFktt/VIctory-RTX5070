@@ -480,6 +480,22 @@ const ACTIONS: [&str; 9] = [
     "SAVE FOR NEXT START",
 ];
 
+/// Saves the host pipeline library before the menu ends the process. The
+/// menu's quit and restart ended it at once, without the save the title's
+/// own end does: the pipelines made since the last save on the clock (every
+/// 10 min under memory pressure) were made again next run, each a stall of
+/// up to 1.6 s on a pass over the screen (user's session of 2026-12-04:
+/// last save 01:19:48, quit through the menu 01:26:51).
+/// `VICTORY_MENU_KEEP_PIPELINES=0`: not saved, as before.
+fn keep_pipelines() {
+    if std::env::var_os("VICTORY_MENU_KEEP_PIPELINES").is_some_and(|v| v == "0") {
+        return;
+    }
+    let started = std::time::Instant::now();
+    crate::pipeline::save_pipeline_cache();
+    tracing::info!(ms = started.elapsed().as_millis() as u64, "settings menu: host pipelines saved before the end");
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Then {
     Play,
@@ -1236,6 +1252,10 @@ impl Menu {
             }
         };
         let cwd = std::env::var_os("VICTORY_MENU_CWD").filter(|p| !p.is_empty());
+        // Before the next run starts: it loads what this one made.
+        if !matches!(then, Then::ClearShaders) {
+            keep_pipelines();
+        }
         let command = format!(
             "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
             then.switch()
@@ -1493,6 +1513,7 @@ impl Menu {
                     SAVE_QUIT => {
                         if self.save() {
                             tracing::info!("settings menu: saved, closing the game");
+                            keep_pipelines();
                             #[cfg(windows)]
                             unsafe {
                                 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};

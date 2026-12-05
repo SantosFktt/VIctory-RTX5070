@@ -8,7 +8,32 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-12-05 manhã (Claude: PIX mostra a GPU parada ~7-9 ms/quadro esperando a tradução das listas; `THIN_THREADS=12` e `VICTORY_KEEP_FAST` testados sem ganho; feature `profile` volta a compilar).
+Última atualização: 2026-12-05 manhã (Claude: travada ao virar a câmera = compilação de passadas de tela novas; o menu F1 saía sem gravar o cache de shaders, corrigido em `keep_pipelines`; `VICTORY_AMBIENT_FOLLOW` testada sem ganho).
+
+## Travada ao virar a câmera + cache de shaders perdido ao sair pelo menu F1 (2026-12-05, correção)
+- Queixa do usuário: "quando vou mexendo a câmera as coisas ficam carregando e a iluminação fica ruim".
+- Teste: scratchpad `cam-run.ps1` (abre o save, espera o mundo, vira o analógico direito 1,5 s para um lado e
+  depois para o outro, tira prints em 0,3/1/3/8 s; `logs\cam\cam1-sheet.jpg`, `cam23-sheet.jpg`).
+- **Travada (0,85-1,8 s):** a primeira vez que uma passada de tela nova aparece (6 alvos 29/28 = G-buffer, ou
+  R16G16B16A16 10), o pipeline é compilado pelo driver e o quadro espera (`VICTORY_SCREEN_WAIT_MS` 10 s:
+  "a pass over the screen was waited for ... made=true"). Na sessão real do usuário (`victory-home\logs\
+  victory-nvidia-20261204-194559.log`) foram 25 esperas de 0,5-1,6 s em 2h40, todas pares de shader diferentes.
+  As texturas não atrasam (`SHOW_AFTER`: 0,43 quadro em média, no máximo 4).
+- **Bug:** "salvar e sair" e "salvar e reiniciar" do menu F1 terminavam o processo (`TerminateProcess`) sem o
+  `save_pipeline_cache()` que o fim normal do título faz. Sob pressão de memória o save periódico só roda a cada
+  10 min, e o usuário perdeu tudo o que foi compilado entre 01:19:48 (último save) e 01:26:51 (saída pelo menu).
+  Na próxima sessão as mesmas passadas travavam de novo.
+- **Correção (`host/menu.rs` `keep_pipelines`, ligada por padrão; `VICTORY_MENU_KEEP_PIPELINES=0` = antes):**
+  grava a biblioteca antes de sair/reiniciar, mas não antes de "limpar cache de shaders". Loga
+  "settings menu: host pipelines saved before the end ms=...". Ainda não foi exercitada no jogo (o menu lê o
+  teclado real, não `VICTORY_KEYS`): conferir essa linha no próximo log do usuário.
+- **Iluminação:** a passagem de cena escura para clara e vice-versa leva 3-8 s para assentar (luma média dos prints
+  cam1 b: 195→172→130→116; cam3 b: 35→36→48→55), que é a adaptação de exposição do título. Nova chave
+  `VICTORY_AMBIENT_FOLLOW` (média lenta do substituto de luz indireta, padrão 0,04/quadro): `0.15` sem
+  diferença visível (cam3) → padrão mantido. Os testes começam em ângulos diferentes a cada vez, então a
+  comparação não é controlada.
+- Opção não testada para a travada em si: `VICTORY_SCREEN_WAIT_MS` menor troca o congelamento por quadros sem a
+  passada (iluminação faltando) até o pipeline ficar pronto.
 
 ## PIX timing capture: a GPU espera a tradução no começo de cada quadro (2026-12-05)
 
