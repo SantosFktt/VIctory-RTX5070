@@ -7,6 +7,7 @@
 #   scripts\play-5070.ps1 -SeriesS -Dlss quality
 #   scripts\play-5070.ps1 -Preload
 #   scripts\play-5070.ps1 -WarmUsed -NoMenu
+#   scripts\play-5070.ps1 -LeanRam   (less RAM held by the layer's caches; A/B it with run-summary.py)
 #   scripts\play-5070.ps1 -Env 'VICTORY_X=1;VICTORY_Y=2'
 param(
     [string]$Exe = '',
@@ -20,6 +21,7 @@ param(
     [switch]$Preload,
     [switch]$WarmUsed,
     [switch]$NoMenu,
+    [switch]$LeanRam,
     [hashtable]$More = @{},
     [string]$Env = ''
 )
@@ -135,6 +137,21 @@ $moreMap = [ordered]@{
     # - Requires PCIe 4.0/5.0 (it slightly regressed at PCIe 3.0); at PCIe 5.0 x16: 23.79->24.52 fps
     #   (harm 23.15->23.93, med 24.80->25.55, min 16.5->17.3, longest 149.9->138.8 ms, submit 16.40->16.03 ms).
     VICTORY_SEND_BAR               = '1'
+}
+if ($LeanRam) {
+    # Opt-in (2026-12-02): the layer's L0 caches use the 16 GB-PC sizes on this 32 GB PC. The title alone holds
+    # ~24 GB of its two windows, so the PC sits at ~3 GB free all session (host memory pressure, 10-13 ms sweeps).
+    # These are the same defaults small_host_ram() picks under 24 GB RAM (docs\bug-journal.md, #1520); no result
+    # is recorded for this PC yet: compare run-summary.py with and without before keeping it.
+    $moreMap.VICTORY_WINDOW_KB       = '1024'
+    $moreMap.VICTORY_WINDOW_TAILS    = '1'
+    $moreMap.VICTORY_BUFFERS_AHEAD   = '512'
+    $moreMap.VICTORY_UPLOAD_POOL_MB  = '128'
+    $moreMap.VICTORY_EXACT_POOL_MB   = '64'
+    $moreMap.VICTORY_BUFFER_POOL     = '0'
+    # Pressure starts at 1.5 GiB free (default 3) and ends above 3.5: this PC sits at ~3 GB free with 35 GB of commit
+    # left, so the 1 Hz texture sweep (9-13 ms on the submitting thread) ran all session. Needs the 2026-12-02 build.
+    $moreMap.VICTORY_PRESSURE_FREE_MB = '1536'
 }
 if ($NoMenu) {
     $moreMap.VICTORY_FULLSCREEN = '1'

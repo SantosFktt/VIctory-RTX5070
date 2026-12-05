@@ -300,10 +300,32 @@ fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    next_pressure_with(was, physical, commit, physical_enter())
+}
+
+/// Free physical memory at or below which pressure begins: 3 GiB, and it ends
+/// above that plus 2 GiB. On a 32 GB PC the title's two 24 GB windows and the
+/// layer's copies keep about 3 GB free all session (six runs of 2026-12-02 on
+/// an RTX 5070 with a 9800X3D: pressure on in every one while 35 GB of commit
+/// was left), so the 1 Hz sweep ran its 9-13 ms texture look on the
+/// submitting thread all the time. `VICTORY_PRESSURE_FREE_MB` moves the line
+/// (opt-in: unset keeps 3 GiB, and 0 never starts pressure on free RAM, so
+/// only the commit line stands).
+fn physical_enter() -> u64 {
+    static ENTER: OnceLock<u64> = OnceLock::new();
+    *ENTER.get_or_init(|| {
+        std::env::var("VICTORY_PRESSURE_FREE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(3 * GIB, |mb| mb * MIB)
+    })
+}
+
+fn next_pressure_with(was: bool, physical: u64, commit: u64, enter: u64) -> bool {
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < enter + 2 * GIB || commit < 6 * GIB
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= enter || commit <= 4 * GIB
     }
 }
 
@@ -880,6 +902,17 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    #[test]
+    fn the_free_ram_line_moves_with_its_switch_and_the_commit_line_stays() {
+        assert!(next_pressure_with(false, 3 * GIB, 16 * GIB, 3 * GIB));
+        assert!(!next_pressure_with(false, 3 * GIB, 16 * GIB, 2 * GIB));
+        assert!(next_pressure_with(false, 2 * GIB, 16 * GIB, 2 * GIB));
+        assert!(next_pressure_with(true, 3 * GIB, 16 * GIB, 2 * GIB));
+        assert!(!next_pressure_with(true, 4 * GIB, 16 * GIB, 2 * GIB));
+        assert!(next_pressure_with(false, 20 * GIB, 4 * GIB, 0));
+        assert!(!next_pressure_with(false, GIB, 16 * GIB, 0));
     }
 
     #[test]

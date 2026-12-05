@@ -8,7 +8,26 @@
 > ainda não revisado). Toda mudança de comportamento fica atrás de uma chave
 > `VICTORY_*` (ou de um perfil de build) para dar para comparar ligado × desligado.
 
-Última atualização: 2026-12-01 noite (Antigravity: portes `lobomfz/VIctory-xmem` `PR #81`/`0c918f19`, `PR #100`/`d8fd34b4` e `fd19a206` `DOM_LOADS`; A/B 1440p → 4K `DLSS Quality` com `VICTORY_SHADER_OPT=959` em **22,45 fps média / 21,64 harm. / 23,80 med. / 14,70 mín.**, `longest 155 ms`, `submit 18,7 ms`, `card 40,3 ms`).
+Última atualização: 2026-12-05 (Claude: A/B de `-LeanRam` sem ganho, fica opt-in; cena de teste agora é a casa do Jason no mundo aberto).
+
+## `-LeanRam` + `VICTORY_PRESSURE_FREE_MB` (2026-12-02 → 12-05, em andamento)
+
+- **Ideia (sessão de 2026-12-02, deixada sem commit):** neste PC de 32 GB o título segura ~24 GB e sobra ~3 GB livres a sessão inteira, então `residency::next_pressure` (entra em pressão com ≤ 3 GiB livres) fica ligado sempre e a varredura de texturas de 1 Hz (9-13 ms na thread de envio) roda o tempo todo, mesmo com ~35 GB de commit sobrando.
+- **Mudanças:** `crates/victory-gpu/src/residency.rs` ganhou `VICTORY_PRESSURE_FREE_MB` (linha de RAM livre; padrão continua 3 GiB, sai acima de linha + 2 GiB; `0` = só a linha de commit vale) + teste `the_free_ram_line_moves_with_its_switch_and_the_commit_line_stays`. `scripts/play-5070.ps1 -LeanRam` (opt-in): caches L0 com os tamanhos de PC de 16 GB (`WINDOW_KB=1024`, `WINDOW_TAILS=1`, `BUFFERS_AHEAD=512`, `UPLOAD_POOL_MB=128`, `EXACT_POOL_MB=64`, `BUFFER_POOL=0`) + `PRESSURE_FREE_MB=1536`.
+- **Checagem:** `cargo test -p victory-gpu --lib residency` 11/11 ok; `target\release-zen5\victory.exe` (02/12 10:46) já inclui a mudança.
+- **A/B (2026-12-05):** `drops.ps1 -Build release-zen5 -Play '-Res 4k -Dlss quality [-LeanRam]' -Seconds 100`, ordem base1 → on1 → base2 → on2 (`logs\drops\lean-*`), `run-summary.py --reports 20`:
+
+| Rodada | Log | fps média / harm. / med. / mín. | > 50 ms (longest) | submit / placa | draws | `min_avail` / `max_priv` MB |
+|---|---|---|---|---|---|---|
+| base1 | `run-20261205-002120.log` | 20,02 / 15,90 / 20,45 / 2,90 | 10,5 % (3306 ms) | 25,6 / 42,4 ms | 8489 | 641 / 27354 |
+| base2 | `run-20261205-002717.log` | 21,23 / 20,89 / 21,90 / 13,70 | 10,7 % (2770 ms) | 23,0 / 39,9 ms | 6632 | 994 / 27630 |
+| lean1 | `run-20261205-002434.log` | 20,07 / 17,76 / 21,25 / 4,70 | 16,2 % (3925 ms) | 26,5 / 41,9 ms | 8554 | 346 / 27554 |
+| lean2 | `run-20261205-002957.log` | 20,10 / 13,98 / 21,45 / 1,90 | 16,2 % (3658 ms) | 27,1 / 41,8 ms | 8803 | 1482 / 27167 |
+
+- **Resultado: sem ganho → `-LeanRam` fica opt-in, padrão inalterado.** `> 50 ms` sobe de ~10,6 % para 16,2 %, `submit` piora ~2 ms. O espelho de buffers cai (2255 → 194 MiB), mas a RAM livre do Windows continua em ~1-3 GB (o espaço é ocupado por outra coisa), a pressão ainda entra e a varredura continua custando 8-9 ms **também com `memory pressure: false`**. Ou seja, o custo da varredura não vem da pressão. O próximo alvo é o próprio custo da varredura (`host.rs`, "the sweep took") e as travadas de 3-4 s ao carregar o mundo aberto (`longest`). Nota: base2 teve menos draws (6632), o que mostra a variância da cena.
+- **Atenção — cena de teste mudou:** o usuário passou do barco (save no mundo aberto, casa do Jason). O "Continue" do `drops.ps1` carrega esse save e o título faz autosave durante a corrida (`victory-data\7952987A\saves`). Backup em `C:\gta6\victory-data\saves-backup-20261205-0025`; cada corrida agora restaura o backup ao fim. Números novos (casa do Jason, ~19,5 fps no print) **não** se comparam com as tabelas antigas (barco/prisão).
+
+Anterior: 2026-12-01 noite (Antigravity: portes `lobomfz/VIctory-xmem` `PR #81`/`0c918f19`, `PR #100`/`d8fd34b4` e `fd19a206` `DOM_LOADS`; A/B 1440p → 4K `DLSS Quality` com `VICTORY_SHADER_OPT=959` em **22,45 fps média / 21,64 harm. / 23,80 med. / 14,70 mín.**, `longest 155 ms`, `submit 18,7 ms`, `card 40,3 ms`).
 
 ## Portes `lobomfz/VIctory-xmem` (`0c918f19`, `d8fd34b4`, `fd19a206` `DOM_LOADS`) (2026-12-01)
 
